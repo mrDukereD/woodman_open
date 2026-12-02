@@ -686,6 +686,44 @@ static bool SetBrowserEmulation()
     return (r == ERROR_SUCCESS);
 }
 
+// ---------------- Content Type of .css ----------------
+// In standards mode IE silently ignores stylesheets whose type is not text/css, and for
+// local files the type comes from the registry. Some editors (PhpED) leave text/plain
+// there: the docker then renders with no styles at all. Fixed only when the value is
+// wrong, per user (HKCU wins over HKLM, no admin rights needed).
+static void FixCssContentType()
+{
+    wchar_t type[128]{};
+    DWORD size = sizeof(type);
+    if (RegGetValueW(HKEY_CLASSES_ROOT, L".css", L"Content Type", RRF_RT_REG_SZ, nullptr, type, &size) == ERROR_SUCCESS
+        && _wcsicmp(type, L"text/css") == 0) return;
+
+    // Read the file association before creating the per-user key: that key hides the machine values.
+    wchar_t progId[256]{};
+    DWORD progSize = sizeof(progId);
+    const bool haveProgId = RegGetValueW(HKEY_CLASSES_ROOT, L".css", nullptr, RRF_RT_REG_SZ, nullptr, progId, &progSize) == ERROR_SUCCESS;
+
+    HKEY hKey{};
+    DWORD disposition = 0;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.css", 0, nullptr, 0,
+        KEY_SET_VALUE, nullptr, &hKey, &disposition);
+    if (rc != ERROR_SUCCESS) {
+        LogLine(L"ERROR: FixCssContentType - RegCreateKeyEx failed (error: " + std::to_wstring(rc) + L")");
+        return;
+    }
+    if (disposition == REG_CREATED_NEW_KEY && haveProgId && progId[0])
+        RegSetValueExW(hKey, nullptr, 0, REG_SZ, (const BYTE*)progId, (DWORD)((wcslen(progId) + 1) * sizeof(wchar_t)));
+
+    static const wchar_t kCss[] = L"text/css";
+    LONG r = RegSetValueExW(hKey, L"Content Type", 0, REG_SZ, (const BYTE*)kCss, (DWORD)sizeof(kCss));
+    RegCloseKey(hKey);
+
+    if (r == ERROR_SUCCESS)
+        LogLine(L"SUCCESS: FixCssContentType - .css Content Type was '" + std::wstring(type) + L"', set to text/css");
+    else
+        LogLine(L"ERROR: FixCssContentType - RegSetValueEx failed (error: " + std::to_wstring(r) + L")");
+}
+
 static void RemoveBrowserEmulation()
 {
     HKEY hKey{};
@@ -1721,6 +1759,7 @@ static int InstallCore(const std::wstring& targetAddons, const InstallOpts& o, s
         else LogLine(L"INFO: CorelDRAW version unknown - VBA delay disable skipped.");
         // Force IE11 edge mode for CorelDRW.exe so the docker (embedded IE) renders correctly.
         SetBrowserEmulation();
+        FixCssContentType();
     }
     PruneAutoBackups(o.keep);
     return 0;
