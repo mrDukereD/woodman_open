@@ -305,6 +305,7 @@ static std::map<std::wstring, std::wstring> g_en = {
     {L"DisableVBA", L"Disable VBA DelayLoad (recommended)"},
     {L"Note", L"Note: Keep the 'wpanel' folder next to this installer EXE."},
     {L"InstallSuccess", L"Installation completed successfully (v{0})."},
+    {L"Installing", L"Installing"},     // окно хода установки, точки дорисовываются
     {L"Error", L"Error:"},
     {L"SettingsSaved", L"Settings backup created."},
     {L"SettingsRestored", L"Settings restored from backup."},
@@ -846,47 +847,6 @@ static std::wstring GetDlgText(HWND hDlg, int id)
     return buf;
 }
 
-// Итоговое окно установки с двумя кнопками: "Да" -> "Запустить CorelDRAW", "Нет" -> "Закончить установку"
-// (подписи подменяет CBT-хук: стандартный MessageBox их не умеет, а манифеста comctl32 v6 для TaskDialog нет).
-static HHOOK g_btnHook = nullptr;
-static LRESULT CALLBACK BtnCaptionHook(int code, WPARAM wParam, LPARAM lParam)
-{
-    if (code == HCBT_ACTIVATE) {
-        HWND h = (HWND)wParam;
-        SetDlgItemTextW(h, IDYES, T(L"RunCorel").c_str());
-        SetDlgItemTextW(h, IDNO, T(L"FinishInstall").c_str());
-        // Кнопки MessageBox рассчитаны на короткие подписи: растягиваем под текст и расширяем окно.
-        HWND bY = GetDlgItem(h, IDYES), bN = GetDlgItem(h, IDNO);
-        if (bY && bN) {
-            HDC dc = GetDC(bY);
-            HFONT old = (HFONT)SelectObject(dc, (HFONT)SendMessageW(bY, WM_GETFONT, 0, 0));
-            SIZE a{}, b{};
-            std::wstring ty = T(L"RunCorel"), tn = T(L"FinishInstall");
-            GetTextExtentPoint32W(dc, ty.c_str(), (int)ty.size(), &a);
-            GetTextExtentPoint32W(dc, tn.c_str(), (int)tn.size(), &b);
-            SelectObject(dc, old); ReleaseDC(bY, dc);
-            RECT ry, rn, rw;
-            GetWindowRect(bY, &ry); GetWindowRect(bN, &rn); GetWindowRect(h, &rw);
-            POINT py{ry.left, ry.top}, pn{rn.left, rn.top};
-            ScreenToClient(h, &py); ScreenToClient(h, &pn);
-            int bh = ry.bottom - ry.top, gap = 8, margin = 12;
-            int bw = std::max<int>(std::max<int>(a.cx, b.cx) + 32, ry.right - ry.left);
-            int need = 2 * bw + gap + 2 * margin;
-            RECT rc; GetClientRect(h, &rc);
-            int cw = rc.right - rc.left;
-            if (need > cw) {
-                SetWindowPos(h, nullptr, rw.left - (need - cw) / 2, rw.top, (rw.right - rw.left) + (need - cw), rw.bottom - rw.top, SWP_NOZORDER);
-                cw = need;
-            }
-            int x0 = (cw - (2 * bw + gap)) / 2;
-            SetWindowPos(bY, nullptr, x0, py.y, bw, bh, SWP_NOZORDER);
-            SetWindowPos(bN, nullptr, x0 + bw + gap, pn.y, bw, bh, SWP_NOZORDER);
-        }
-        UnhookWindowsHookEx(g_btnHook); g_btnHook = nullptr;
-        return 0;
-    }
-    return CallNextHookEx(g_btnHook, code, wParam, lParam);
-}
 // Corel запускаем через explorer.exe: установщик работает от администратора, а Corel от администратора не нужен
 // (другой профиль, не работает перетаскивание файлов).
 static void LaunchCorelFor(const std::wstring& addonsPath)
@@ -896,18 +856,6 @@ static void LaunchCorelFor(const std::wstring& addonsPath)
     const std::wstring exe = addonsPath.substr(0, cut) + L"\\CorelDRW.exe";
     if (!PathFileExistsW(exe.c_str())) { LogLine(L"INFO: CorelDRW.exe not found: " + exe); return; }
     ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + exe + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
-}
-// Возвращает true, если пользователь выбрал запуск Corel (тогда установщик закрывается).
-static bool ShowDoneAskRun(HWND hDlg, const std::wstring& text, const std::wstring& addonsPath)
-{
-    size_t cut = addonsPath.find_last_of(L'\\');
-    const bool haveExe = cut != std::wstring::npos && PathFileExistsW((addonsPath.substr(0, cut) + L"\\CorelDRW.exe").c_str());
-    if (!haveExe) { MessageBoxW(hDlg, text.c_str(), T(L"Title").c_str(), MB_OK | MB_ICONINFORMATION); return false; }
-    g_btnHook = SetWindowsHookExW(WH_CBT, BtnCaptionHook, nullptr, GetCurrentThreadId());
-    int r = MessageBoxW(hDlg, text.c_str(), T(L"Title").c_str(), MB_YESNO | MB_ICONINFORMATION);
-    if (g_btnHook) { UnhookWindowsHookEx(g_btnHook); g_btnHook = nullptr; }
-    if (r == IDYES) { LaunchCorelFor(addonsPath); return true; }
-    return false;
 }
 
 static void ShowMsg(HWND hDlg, const std::wstring& text, UINT icon = MB_ICONINFORMATION)
@@ -1765,6 +1713,185 @@ static int InstallCore(const std::wstring& targetAddons, const InstallOpts& o, s
     return 0;
 }
 
+// ---------------- Окно хода установки ----------------
+// Копия + копирование на медленном диске или под антивирусом идут долго. Раньше это шло в потоке окна:
+// окно замирало, и пользователи думали, что установщик завис. Теперь копирует фоновый поток, а окно
+// показывает "Устанавливается" с бегущими точками, затем "WPanel vX установлен" и кнопки
+// "Запустить CorelDRAW" / "Закончить установку" (первой нет, если CorelDRW.exe не найден).
+// Ошибки установки окно не показывает: закрывается, и DoInstall выводит их прежними сообщениями.
+// Окно "файлы заняты, Повторить" (InstallCore) открывается из фонового потока - оно MB_TOPMOST, поверх этого окна.
+static const UINT WM_APP_INSTALL_DONE = WM_APP + 1;
+static const UINT_PTR kProgressTimer = 1;
+
+struct InstallJob {
+    std::wstring target;
+    InstallOpts opts;
+    std::wstring locked;
+    int rc = -1;
+    bool haveExe = false;              // есть CorelDRW.exe рядом с Addons - предлагаем запуск
+    bool done = false;
+    int dots = 0;
+    HWND hwnd = nullptr;
+    HANDLE thread = nullptr;
+    HFONT bigFont = nullptr;
+};
+
+static DWORD WINAPI InstallThreadProc(LPVOID p)
+{
+    InstallJob* j = (InstallJob*)p;
+    j->rc = InstallCore(j->target, j->opts, &j->locked, nullptr);
+    PostMessageW(j->hwnd, WM_APP_INSTALL_DONE, 0, 0);
+    return 0;
+}
+
+static void ProgressSetDotsText(HWND h, InstallJob* j)
+{
+    SetDlgItemTextW(h, IDC_STATIC_PROGRESS, (T(L"Installing") + std::wstring(j->dots, L'.')).c_str());
+}
+
+// Надпись "Устанавливается..." выровнена влево и стоит по центру окна с учётом трёх точек:
+// точки растут вправо, а само слово не прыгает.
+static void ProgressPlaceLabel(HWND h, InstallJob* j)
+{
+    HWND lbl = GetDlgItem(h, IDC_STATIC_PROGRESS);
+    RECT rl; GetWindowRect(lbl, &rl);
+    POINT pl{rl.left, rl.top}; ScreenToClient(h, &pl);
+    RECT rc; GetClientRect(h, &rc);
+    const int margin = pl.x, cw = rc.right;
+    HDC dc = GetDC(lbl);
+    HFONT old = (HFONT)SelectObject(dc, j->bigFont ? j->bigFont : (HFONT)SendMessageW(lbl, WM_GETFONT, 0, 0));
+    const std::wstring s = T(L"Installing") + L"...";
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &sz);
+    SelectObject(dc, old); ReleaseDC(lbl, dc);
+    int w = std::min<int>(sz.cx + 4, cw - 2 * margin);
+    SetWindowPos(lbl, nullptr, (cw - w) / 2, pl.y, w, rl.bottom - rl.top, SWP_NOZORDER);
+}
+
+// Итог: надпись на всю ширину по центру, кнопки под длину подписей (переводы бывают длинными),
+// при нужде окно расширяется.
+static void ProgressShowDone(HWND h, InstallJob* j)
+{
+    HWND lbl = GetDlgItem(h, IDC_STATIC_PROGRESS);
+    HWND bRun = GetDlgItem(h, IDYES), bFin = GetDlgItem(h, IDNO);
+    const std::wstring tRun = T(L"RunCorel"), tFin = T(L"FinishInstall");
+    SetWindowTextW(bRun, tRun.c_str());
+    SetWindowTextW(bFin, tFin.c_str());
+
+    HDC dc = GetDC(bFin);
+    HFONT old = (HFONT)SelectObject(dc, (HFONT)SendMessageW(bFin, WM_GETFONT, 0, 0));
+    SIZE a{}, b{};
+    GetTextExtentPoint32W(dc, tRun.c_str(), (int)tRun.size(), &a);
+    GetTextExtentPoint32W(dc, tFin.c_str(), (int)tFin.size(), &b);
+    SelectObject(dc, old); ReleaseDC(bFin, dc);
+
+    RECT rb; GetWindowRect(bFin, &rb);
+    POINT pb{rb.left, rb.top}; ScreenToClient(h, &pb);
+    RECT rl; GetWindowRect(lbl, &rl);
+    POINT pl{rl.left, rl.top}; ScreenToClient(h, &pl);
+    RECT rc; GetClientRect(h, &rc);
+    const int n = j->haveExe ? 2 : 1, gap = 8, margin = 12, bh = rb.bottom - rb.top;
+    const int bw = std::max<int>(std::max<int>(j->haveExe ? a.cx : 0, b.cx) + 32, rb.right - rb.left);
+    const int need = n * bw + (n - 1) * gap + 2 * margin;
+    int cw = rc.right;
+    if (need > cw) {
+        RECT rw; GetWindowRect(h, &rw);
+        SetWindowPos(h, nullptr, rw.left - (need - cw) / 2, rw.top, (rw.right - rw.left) + (need - cw), rw.bottom - rw.top, SWP_NOZORDER);
+        cw = need;
+    }
+    const int x0 = (cw - (n * bw + (n - 1) * gap)) / 2;
+    if (j->haveExe) {
+        SetWindowPos(bRun, nullptr, x0, pb.y, bw, bh, SWP_NOZORDER);
+        SetWindowPos(bFin, nullptr, x0 + bw + gap, pb.y, bw, bh, SWP_NOZORDER);
+    }
+    else SetWindowPos(bFin, nullptr, x0, pb.y, bw, bh, SWP_NOZORDER);
+
+    std::wstring s = T(L"InstallSuccess");
+    size_t p = s.find(L"{0}");
+    if (p != std::wstring::npos) s.replace(p, 3, g_version);
+    LONG_PTR st = GetWindowLongPtrW(lbl, GWL_STYLE);
+    SetWindowLongPtrW(lbl, GWL_STYLE, (st & ~(LONG_PTR)SS_TYPEMASK) | SS_CENTER);
+    SetWindowPos(lbl, nullptr, margin, pl.y, cw - 2 * margin, rl.bottom - rl.top, SWP_NOZORDER);
+    SetWindowTextW(lbl, s.c_str());
+    InvalidateRect(lbl, nullptr, TRUE);
+
+    ShowWindow(bRun, j->haveExe ? SW_SHOW : SW_HIDE);
+    ShowWindow(bFin, SW_SHOW);
+    const int def = j->haveExe ? IDYES : IDNO;
+    SendMessageW(h, DM_SETDEFID, def, 0);
+    SendMessageW(h, WM_NEXTDLGCTL, (WPARAM)GetDlgItem(h, def), TRUE);
+    EnableMenuItem(GetSystemMenu(h, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
+}
+
+static INT_PTR CALLBACK ProgressDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    InstallJob* j = (InstallJob*)GetWindowLongPtrW(h, DWLP_USER);
+    switch (msg) {
+    case WM_INITDIALOG:
+    {
+        j = (InstallJob*)lp;
+        SetWindowLongPtrW(h, DWLP_USER, (LONG_PTR)j);
+        j->hwnd = h;
+        SetWindowTextW(h, T(L"Title").c_str());
+        // пока идёт копирование, окно не закрывается (крестик серый, Esc и Alt+F4 игнорируются)
+        EnableMenuItem(GetSystemMenu(h, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+        HFONT f = (HFONT)SendMessageW(h, WM_GETFONT, 0, 0);
+        LOGFONTW lf{};
+        if (f && GetObjectW(f, sizeof(lf), &lf)) {
+            lf.lfHeight = lf.lfHeight * 3 / 2;
+            lf.lfWeight = FW_SEMIBOLD;
+            j->bigFont = CreateFontIndirectW(&lf);
+            if (j->bigFont) SendDlgItemMessageW(h, IDC_STATIC_PROGRESS, WM_SETFONT, (WPARAM)j->bigFont, FALSE);
+        }
+        ProgressPlaceLabel(h, j);
+        ProgressSetDotsText(h, j);
+        SetTimer(h, kProgressTimer, 400, nullptr);
+        j->thread = CreateThread(nullptr, 0, InstallThreadProc, j, 0, nullptr);
+        if (!j->thread) {                       // поток не создался - ставим как раньше, в потоке окна
+            LogLine(L"WARN: CreateThread failed, installing synchronously.");
+            InstallThreadProc(j);
+        }
+        return FALSE;
+    }
+
+    case WM_TIMER:
+        if (wp == kProgressTimer && j && !j->done) {
+            j->dots = (j->dots + 1) % 4;
+            ProgressSetDotsText(h, j);
+        }
+        return TRUE;
+
+    case WM_APP_INSTALL_DONE:
+        KillTimer(h, kProgressTimer);
+        if (j->thread) { WaitForSingleObject(j->thread, INFINITE); CloseHandle(j->thread); j->thread = nullptr; }
+        j->done = true;
+        if (j->rc != 0) { EndDialog(h, IDNO); return TRUE; }
+        ProgressShowDone(h, j);
+        return TRUE;
+
+    case WM_CTLCOLORDLG:
+        return (INT_PTR)g_brushBackground;
+
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        return (INT_PTR)g_brushBackground;
+
+    case WM_COMMAND:
+        if (!j || !j->done) return TRUE;
+        switch (LOWORD(wp)) {
+        case IDYES: EndDialog(h, IDYES); return TRUE;
+        case IDNO: case IDOK: case IDCANCEL: EndDialog(h, IDNO); return TRUE;
+        }
+        return TRUE;
+
+    case WM_DESTROY:
+        KillTimer(h, kProgressTimer);
+        if (j && j->bigFont) { DeleteObject(j->bigFont); j->bigFont = nullptr; }
+        return FALSE;
+    }
+    return FALSE;
+}
+
 static bool DoInstall(HWND hDlg)
 {
     if (!HasSourceFolder()) {
@@ -1779,14 +1906,23 @@ static bool DoInstall(HWND hDlg)
         return false;
     }
 
-    InstallOpts o;
-    o.kind = L"install";
-    std::wstring locked;
-    int rc = InstallCore(targetAddons, o, &locked, nullptr);
+    InstallJob job;
+    job.target = targetAddons;
+    job.opts.kind = L"install";
+    size_t cut = targetAddons.find_last_of(L'\\');
+    job.haveExe = cut != std::wstring::npos && PathFileExistsW((targetAddons.substr(0, cut) + L"\\CorelDRW.exe").c_str());
+    INT_PTR r = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_PROGRESS), hDlg, ProgressDlgProc, (LPARAM)&job);
+    bool noWindow = false;
+    if (r == -1) {                              // окно хода не создалось - ставим без него, как раньше
+        LogLine(L"WARN: progress window failed, installing without it.");
+        job.rc = InstallCore(targetAddons, job.opts, &job.locked, nullptr);
+        noWindow = true;
+    }
+    int rc = job.rc;
     if (rc == 4) {
         std::wstring msg = T(L"FilesInUse");
         size_t p = msg.find(L"{0}");
-        if (p != std::wstring::npos) msg.replace(p, 3, locked);
+        if (p != std::wstring::npos) msg.replace(p, 3, job.locked);
         ShowMsg(hDlg, msg, MB_ICONWARNING);
         return false;
     }
@@ -1796,12 +1932,14 @@ static bool DoInstall(HWND hDlg)
         return false;
     }
 
-    std::wstring successMsg = T(L"InstallSuccess");
-    size_t pos = successMsg.find(L"{0}");
-    if (pos != std::wstring::npos) {
-        successMsg.replace(pos, 3, g_version);
+    if (noWindow) {
+        std::wstring successMsg = T(L"InstallSuccess");
+        size_t pos = successMsg.find(L"{0}");
+        if (pos != std::wstring::npos) successMsg.replace(pos, 3, g_version);
+        ShowMsg(hDlg, successMsg, MB_ICONINFORMATION);
     }
-    if (ShowDoneAskRun(hDlg, successMsg, targetAddons)) {
+    else if (r == IDYES) {
+        LaunchCorelFor(targetAddons);
         EndDialog(hDlg, 0);   // Corel запущен - установщик закрываем
         return true;
     }
