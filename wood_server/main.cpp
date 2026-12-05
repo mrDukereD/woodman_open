@@ -1795,6 +1795,7 @@ finished:
 }
 
 #include "update_mode.inc"
+#include "fonts_mode.inc"
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
@@ -1808,6 +1809,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (cmd == L"api") {                     // запросы докера к сайту (panel_api.php): сам Corel в сеть не ходит
         return upd::api(argc, argv);
+    }
+    if (cmd == L"fonts") {                   // шрифты пользователя для поиска шрифтов: сканирование
+        return fonts::run(argc, argv);
     }
     if (cmd != L"serve" && cmd != L"batch" && cmd != L"view") {
         fprintf(stderr, "wood_server.exe serve|batch|view|update [--code <dir>] [--work <dir>] [--port N] [--token T] [--portfile f] [--verbose]\n"
