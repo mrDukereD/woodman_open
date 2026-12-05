@@ -228,7 +228,14 @@ static bool CopyDirRecursive(const std::wstring& src, const std::wstring& dst, b
             EnsureDir(dst);
             if (rollback && SameFileStamp(s, d)) continue;
             if (g_skipIdentical && IsLockableName(fd.cFileName) && FilesIdentical(s, d)) { LogLine(L"INFO: unchanged, skipped: " + d); continue; }
+            // "только чтение" у старого файла: CopyFileW поверх него падает с ACCESS_DENIED посреди установки
+            const DWORD da = GetFileAttributesW(d.c_str());
+            if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(d.c_str(), da & ~FILE_ATTRIBUTE_READONLY);
             if (!CopyFileW(s.c_str(), d.c_str(), FALSE)) {
+                const DWORD ce = GetLastError();
+                // занят, но уже такой же (FindLockedFiles его пропустил) - менять нечего
+                if (!rollback && ce == ERROR_SHARING_VIOLATION && FilesIdentical(s, d)) { LogLine(L"INFO: in use but unchanged, skipped: " + d); continue; }
+                SetLastError(ce);
                 LogLine(L"ERROR: CopyDirRecursive - CopyFile failed (err " + std::to_wstring(GetLastError()) + L"): " + s + L" -> " + d);
                 if (!rollback) { FindClose(h); return false; }
                 allOk = false;
@@ -1269,6 +1276,36 @@ static int FileLockedForWrite(const std::wstring& path, std::wstring* who)
 
 static bool g_fromCorel = false;   // --silent: запуск из обновления докера (wood_server.exe), а не ручная установка
 
+// Остальные файлы релиза (кроме kFiles - у них свои правила): существующий в установке файл, который нельзя открыть на запись
+// (занят), а содержимое отличается от релиза. Раньше их не проверяли: копирование падало на таком файле посреди установки
+// (DLL, которые грузит main.dll; файлы, открытые сервером рендера или антивирусом), часть файлов уже была заменена, дальше
+// откат - и докер говорил "обновление не удалось". Теперь установка в этом случае не начинается вовсе (код 4).
+static void FindLockedInTree(const std::wstring& src, const std::wstring& dst, const std::wstring& rel,
+                             const wchar_t* const* skip, size_t nskip, std::wstring& locked)
+{
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring r = rel.empty() ? std::wstring(fd.cFileName) : rel + L"\\" + fd.cFileName;
+        const std::wstring s = src + L"\\" + fd.cFileName, d = dst + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (PathIsDirectoryW(d.c_str())) FindLockedInTree(s, d, r, skip, nskip, locked);
+            continue;
+        }
+        bool special = false;
+        for (size_t i = 0; i < nskip && !special; i++) special = _wcsicmp(r.c_str(), skip[i]) == 0;
+        if (special || !PathFileExistsW(d.c_str())) continue;
+        std::wstring who;
+        if (FileLockedForWrite(d, &who) != 1) continue;
+        if (FilesIdentical(s, d)) continue;              // занят, но тот же: копирование его пропустит
+        LogLine(L"INFO: FindLockedFiles - locked" + (who.empty() ? L"" : L" by " + who) + L": " + d);
+        locked += L"  " + r + (who.empty() ? L"" : L" (" + who + L")") + L"\n";
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 // A DLL loaded by CorelDRAW cannot be opened for writing (sharing violation).
 // srcRoot - папка wpanel релиза: одинаковые с ним файлы занятыми не считаются (их не копируют).
 static std::wstring FindLockedFiles(const std::wstring& dstRoot, const std::wstring& srcRoot = L"")
@@ -1293,15 +1330,15 @@ static std::wstring FindLockedFiles(const std::wstring& dstRoot, const std::wstr
             if (corelOpen) locked += L"  " + std::wstring(rel) + L" (CorelDRAW)\n";
             continue;
         }
-        // main*.dll: настоящая проверка занятости нужна только при ручной установке. Из Corel (--silent) её выгружает proxy,
-        // а ждёт и проверяет wood_server.exe до запуска установщика.
-        if (g_fromCorel && _wcsnicmp(rel, L"bin\\main", 8) == 0) continue;
+        // main*.dll проверяем и из Corel (--silent): её выгружает proxy, а wood_server.exe ждёт выгрузки до запуска установщика,
+        // но если она всё же загружена - лучше код 4 (wood_server закроет Corel и поставит снова), чем сбой посреди копирования.
         std::wstring who;
         int held = FileLockedForWrite(p, &who);
         if (held != 1) continue;
         LogLine(L"INFO: FindLockedFiles - locked" + (who.empty() ? L"" : L" by " + who) + L": " + p);
         locked += L"  " + std::wstring(rel) + (who.empty() ? L"" : L" (" + who + L")") + L"\n";
     }
+    if (!srcRoot.empty()) FindLockedInTree(srcRoot, dstRoot, L"", kFiles, _countof(kFiles), locked);
     return locked;
 }
 
