@@ -101,6 +101,8 @@ static CRITICAL_SECTION g_jobCs;
 static std::shared_ptr<GrblJob> g_job;            // последнее задание (после конца остаётся до следующего job_start)
 static std::atomic<bool> g_jobActive{ false };    // задание идёт: порт принадлежит ему, поток порта не опрашивает
 
+static std::string g_jobTitle;                    // заголовок окна задания (для панели после перезапуска Corel), под g_jobCs
+
 static std::shared_ptr<GrblJob> jobGet()
 {
     EnterCriticalSection(&g_jobCs);
@@ -186,6 +188,7 @@ static int startJob(const GrblArgs& a, GrblResult& r)
 
     EnterCriticalSection(&g_jobCs);
     g_job = job;
+    g_jobTitle = GrblW2U(tx.title);
     LeaveCriticalSection(&g_jobCs);
     cacheInvalidate();
     g_jobActive.store(true);
@@ -220,6 +223,10 @@ static void fillJobState(GrblResult& r, GrblJob& j)
     r.setI("inflight", j.inflightBytes.load());
     char ms = j.machState.load();
     r.setSu("machState", ms ? std::string(1, ms) : std::string());
+    EnterCriticalSection(&g_jobCs);
+    std::string ttl = g_jobTitle;
+    LeaveCriticalSection(&g_jobCs);
+    r.setSu("jobTitle", ttl);
     std::lock_guard<std::mutex> g(j.mx);
     r.setSu("jobError", j.lastError);
     r.setSu("jobErrCode", j.errCode);
@@ -311,7 +318,24 @@ static GrblResult runViaQueue(const std::string& cmd, const GrblArgs& a, DWORD w
 }
 
 // ---------- обработка запроса ----------
+static GrblResult handleCore(const GrblArgs& a);
+
+// Пока идёт задание, КАЖДЫЙ ответ несёт его состояние (jobActive, execNum, totalExec, jobPaused, jobTitle ...):
+// заново открытый Corel узнаёт о задании из первого же ответа (hello, position, ping, "?" из консоли).
 static GrblResult handle(const GrblArgs& a)
+{
+    GrblResult r = handleCore(a);
+    if (g_jobActive.load())
+    {
+        if (r.kv.find("jobPhase") == r.kv.end())
+            if (auto j = jobGet()) fillJobState(r, *j);
+        // «станок занят» из-за задания - отдельный код: панель скажет «идёт задание», а не «нужно состояние Idle»
+        if (!r.ok && r.errCode == "cnc_err_busy") r.errCode = "cnc_err_job_running";
+    }
+    return r;
+}
+
+static GrblResult handleCore(const GrblArgs& a)
 {
     GrblResult r;
     std::string cmd = GrblW2U(a.text("cmd"));
@@ -458,6 +482,17 @@ static GrblResult handle(const GrblArgs& a)
             else if (line == "^X" || line == "^x" || _stricmp(line.c_str(), "ctrl-x") == 0 || _stricmp(line.c_str(), "0x18") == 0) rt = 0x18;
             else if (_stricmp(line.c_str(), "0x9E") == 0 || _stricmp(line.c_str(), "spindle_toggle") == 0) rt = (char)0x9E;
             if (!rt) { r.fail(L"cnc_err_busy", L"GRBL: идёт задание, команда не отправлена"); return r; }
+            if (rt == '?')                                      // порт у задания, оно само опрашивает "?": отдаём последний статус из кэша
+            {
+                std::string cl;
+                EnterCriticalSection(&g_cacheCs);
+                if (g_cache.valid) cl = g_cache.line;
+                LeaveCriticalSection(&g_cacheCs);
+                r.setSu("reply", cl);
+                r.setI("sent", 1);
+                r.setI("received", (int)cl.size());
+                return r.success(), r;
+            }
             GrblRtWrite(g_link, &rt, 1);
             r.setSu("reply", std::string());
             r.setI("sent", 1);
