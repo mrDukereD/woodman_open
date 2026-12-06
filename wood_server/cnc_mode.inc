@@ -4,7 +4,7 @@
 //
 // Связь с main.dll - именованный пайп \\.\pipe\woodman_cnc_<SessionId>: одно соединение = один запрос, строка
 // плоского JSON (GrblArgs) -> строка JSON (GrblResult). Ключ "cmd" - команда, "waitMs" - сколько ждать ответ.
-// Команды: hello, status, disconnect, shutdown, reset_cancel + все короткие GRBL из grbl_link (ping, position, move,
+// Команды: hello, status, disconnect, shutdown, reset_cancel, resume_warm (протокол 4: 0x9E, пауза warmMs в хосте, "~"; статус warmPending) + все короткие GRBL из grbl_link (ping, position, move,
 // jog_start, jog_cancel, reset, origin, start, stop, pause, pulse, home, zprobe, grbl_read, grbl_write, unlock, raw_line).
 // Wi-Fi (controller=grbl-wifi, ip, port): те же команды и то же потоковое задание поверх telnet-сокета (одно открытое
 // соединение на хост); job_start с sdJob=1 - SD-задание FluidNC: файл по HTTP на карту, $SD/Run, слежение (grbl_link GrblJobRunSd).
@@ -20,7 +20,7 @@
 
 namespace cncmode {
 
-static const int kProto = 3;                      // версия протокола пайпа (DLL сверяет в hello); 2 - команды job_*, 3 - Wi-Fi и SD-задание
+static const int kProto = 4;                      // версия протокола пайпа (DLL сверяет в hello); 2 - команды job_*, 3 - Wi-Fi и SD-задание, 4 - resume_warm, stopOnError, ping "занят"
 static const DWORD kIdleExitMs = 180000;          // N = 3 мин без запросов -> отпустить порт и выйти
 static const DWORD kPollMs = 250;                 // опрос "?"
 static const DWORD kCacheFreshMs = 500;           // статус из кэша, пока он свежее
@@ -114,6 +114,83 @@ static std::shared_ptr<GrblJob> jobGet()
 }
 
 #include "cnc_job_window.inc"
+
+// ---------- resume_warm (протокол 4): прогрев нагрева после паузы живёт в хосте, переживает Corel и «Отключиться» ----------
+// Пауза пенорезки гасит нагрев (0x9E в Hold). resume_warm: 0x9E (нагрев снова), ждать warmMs в своём потоке, затем "~".
+// Отмена ожидания: stop/pause/job_pause (снова 0x9E - нагрев выключить), job_cancel/reset (0x18 сам гасит), новый resume_warm.
+// disconnect во время прогрева откладывается: порт закроется после "~".
+static CRITICAL_SECTION g_warmCs;
+static bool g_warmPending = false;                // под g_warmCs
+static LONG g_warmGen = 0;                        // под g_warmCs: номер ожидания, старый поток при несовпадении выходит
+static DWORD g_warmEnd = 0;                       // под g_warmCs: GetTickCount() конца прогрева
+static bool g_warmDisconnect = false;             // под g_warmCs: был disconnect - закрыть порт после "~"
+
+static bool warmIsPending() { EnterCriticalSection(&g_warmCs); bool p = g_warmPending; LeaveCriticalSection(&g_warmCs); return p; }
+
+static void warmCancel(bool spindleOff)
+{
+    EnterCriticalSection(&g_warmCs);
+    ++g_warmGen;
+    bool was = g_warmPending;
+    g_warmPending = false;
+    g_warmDisconnect = false;
+    if (was && spindleOff) { unsigned char b = 0x9E; GrblRtWrite(g_link, &b, 1); }
+    LeaveCriticalSection(&g_warmCs);
+    if (was) logf("resume_warm: cancelled%s", spindleOff ? " (0x9E: heat off)" : "");
+}
+
+static DWORD WINAPI warmThread(LPVOID p)
+{
+    LONG gen = (LONG)(INT_PTR)p;
+    for (;;)
+    {
+        EnterCriticalSection(&g_warmCs);
+        bool stale = gen != g_warmGen;
+        bool due = (LONG)(GetTickCount() - g_warmEnd) >= 0;
+        LeaveCriticalSection(&g_warmCs);
+        if (stale || g_quit.load()) return 0;
+        if (due) break;
+        Sleep(50);
+    }
+    EnterCriticalSection(&g_warmCs);
+    if (gen != g_warmGen) { LeaveCriticalSection(&g_warmCs); return 0; }
+    auto j = jobGet();
+    if (g_jobActive.load() && j && !j->done.load() && !j->cancelled.load()) GrblJobPause(g_link, *j, false);   // "~" + paused=false
+    else { unsigned char b = '~'; GrblRtWrite(g_link, &b, 1); }
+    g_warmPending = false;
+    bool disc = g_warmDisconnect;
+    g_warmDisconnect = false;
+    LeaveCriticalSection(&g_warmCs);
+    logf("resume_warm: warm-up done, '~' sent%s", disc ? ", deferred disconnect" : "");
+    if (disc && !g_jobActive.load()) { GrblLinkClose(g_link); cacheInvalidate(); }
+    return 0;
+}
+
+static int warmStart(const GrblArgs& a, GrblResult& r)
+{
+    if (!CncGrblDevIsOpen(g_link.dev)) return r.fail(L"cnc_err_com", L"GRBL: порт не открыт");
+    int ms = a.getInt("warmMs", 0);
+    if (ms < 0) ms = 0;
+    if (ms > 300000) ms = 300000;
+    EnterCriticalSection(&g_warmCs);
+    if (!g_warmPending)                           // нагрев уже включён предыдущим resume_warm - повторный 0x9E его бы выключил
+    {
+        unsigned char b = 0x9E;
+        if (!GrblRtWrite(g_link, &b, 1)) { LeaveCriticalSection(&g_warmCs); return r.fail(L"cnc_err_com", L"GRBL: не удалось отправить 0x9E"); }
+    }
+    LONG gen = ++g_warmGen;
+    g_warmPending = true;
+    g_warmDisconnect = false;
+    g_warmEnd = GetTickCount() + (DWORD)ms;
+    LeaveCriticalSection(&g_warmCs);
+    HANDLE t = CreateThread(nullptr, 0, warmThread, (LPVOID)(INT_PTR)gen, 0, nullptr);
+    if (!t) { warmCancel(true); return r.fail(L"cnc_err_internal", L"GRBL: ошибка создания потока прогрева"); }
+    CloseHandle(t);
+    logf("resume_warm: 0x9E sent, wait %d ms then '~'", ms);
+    r.setB("warmPending", true);
+    r.setI("warmMs", ms);
+    return r.success();
+}
 
 // ---------- опрос "?" в фоне ----------
 static void pollStatus()
@@ -216,6 +293,7 @@ static int startJob(const GrblArgs& a, GrblResult& r)
     if (it == a.kv.end() || it->second.empty()) return r.fail(L"cnc_err_job_empty", L"GRBL: нет данных G-code");
     auto job = std::make_shared<GrblJob>();
     if (!GrblJobSplit(it->second, *job)) return r.fail(L"cnc_err_job_empty", L"GRBL: нет исполняемых строк");
+    job->stopOnError = a.getBool("stopOnError", false);      // "1": первая error:N срывает задание (hold + 0x18)
     if (wifi && a.text("ip").empty()) return r.fail(L"cnc_err_no_ip", L"ip is required");
     std::wstring err;
     if (!GrblLinkEnsureOpen(g_link, a, r, err)) return r.fail(err);
@@ -395,6 +473,8 @@ static GrblResult handleCore(const GrblArgs& a);
 static GrblResult handle(const GrblArgs& a)
 {
     GrblResult r = handleCore(a);
+    // Прогрев resume_warm виден в КАЖДОМ ответе (в т.ч. raw_line "?"): панель после перезапуска Corel подхватывает и снимает его по этому полю.
+    if (r.kv.find("warmPending") == r.kv.end()) r.setB("warmPending", warmIsPending());
     if (g_jobActive.load())
     {
         if (r.kv.find("jobPhase") == r.kv.end())
@@ -415,8 +495,13 @@ static GrblResult handleCore(const GrblArgs& a)
     if (waitMs > 120000) waitMs = 120000;
     touch();
 
+    // идущий прогрев (resume_warm) отменяют Стоп/Пауза/сброс/новый прогрев
+    if (cmd == "stop" || cmd == "pause" || cmd == "job_pause") warmCancel(true);       // нагрев снова выключить (0x9E)
+    else if (cmd == "job_cancel" || cmd == "reset") warmCancel(false);                // 0x18 гасит нагрев сам
+
     if (cmd == "hello")
     {
+        r.setB("warmPending", warmIsPending());
         r.setI("proto", kProto);
         r.setI("pid", (int)GetCurrentProcessId());
         r.setSu("build", std::string(__DATE__ " " __TIME__));
@@ -430,6 +515,7 @@ static GrblResult handleCore(const GrblArgs& a)
         r.setB("busy", g_busy.load());
         r.setI("stage", g_link.stage.load());
         r.setB("jobActive", g_jobActive.load());
+        r.setB("warmPending", warmIsPending());
         if (auto j = jobGet()) fillJobState(r, *j);
         EnterCriticalSection(&g_cacheCs);
         if (g_cache.valid)
@@ -445,7 +531,7 @@ static GrblResult handleCore(const GrblArgs& a)
     }
     if (cmd == "shutdown")
     {
-        if (g_jobActive.load()) { r.fail(L"cnc_err_busy", L"GRBL: идёт задание"); return r; }
+        if (g_jobActive.load() || warmIsPending()) { r.fail(L"cnc_err_busy", L"GRBL: идёт задание или прогрев"); return r; }
         g_quit.store(true);
         r.success();
         return r;
@@ -477,9 +563,25 @@ static GrblResult handleCore(const GrblArgs& a)
         r.success();
         return r;
     }
+    if (cmd == "resume_warm")
+    {
+        warmStart(a, r);
+        return r;
+    }
     if (cmd == "disconnect")
     {
         if (g_jobActive.load()) { r.fail(L"cnc_err_busy", L"GRBL: идёт задание"); return r; }
+        EnterCriticalSection(&g_warmCs);
+        bool warm = g_warmPending;
+        if (warm) g_warmDisconnect = true;     // прогрев переживает «Отключиться»: порт закроется после "~"
+        LeaveCriticalSection(&g_warmCs);
+        if (warm)
+        {
+            r.setB("portOpen", true);
+            r.setB("warmPending", true);
+            logf("disconnect deferred: warm-up pending");
+            return r.success(), r;
+        }
         g_link.abort.store(true);          // долгая команда в работе - оборвать
         return runViaQueue(cmd, a, waitMs);
     }
@@ -516,7 +618,7 @@ static GrblResult handleCore(const GrblArgs& a)
     if (g_jobActive.load())
     {
         auto j = jobGet();
-        if (cmd == "stop" || cmd == "pause")                  // Стоп из панели = Отмена задания (сброс и возврат в ноль делает поток задания)
+        if (cmd == "stop" || cmd == "pause")                  // Стоп из панели = Отмена задания (только остановка: поток задания шлёт 0x18, без $X и без возврата в ноль)
         {
             if (j) GrblJobCancel(g_link, *j);
             r.setI("sent", 1);
@@ -689,7 +791,7 @@ static void lifeLoop()
         ULONGLONG now = GetTickCount64();
         LONG64 lr = g_lastReq.load();
         // идёт задание или открыто окно задания (с ошибкой): не выходить, при любом Corel
-        if (g_jobActive.load() || g_jwOpen.load()) { gone = 0; continue; }
+        if (g_jobActive.load() || g_jwOpen.load() || warmIsPending()) { gone = 0; continue; }
         if (!g_busy.load() && lr && now - (ULONGLONG)lr > kIdleExitMs) { logf("exit: idle"); break; }
         if (GetTickCount() - lastCheck < 5000) continue;
         lastCheck = GetTickCount();
@@ -705,6 +807,7 @@ static int run(int, wchar_t**)
     InitializeCriticalSection(&g_qcs);
     InitializeCriticalSection(&g_cacheCs);
     InitializeCriticalSection(&g_jobCs);
+    InitializeCriticalSection(&g_warmCs);
     g_qev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_link.keepOpen = true;
     SetUnhandledExceptionFilter(crashFilter);

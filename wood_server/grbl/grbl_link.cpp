@@ -1256,6 +1256,9 @@ int HandlePing(GrblLink& L, const GrblArgs& a, GrblResult& r)
     CncGrblSerialPurgeRx(L.dev);
     Sleep(50);  // USB-UART (CH340/STM32 CDC) успокаивается
 
+    // alive: станок хоть что-то ответил (error:N, ALARM, "<...>", ok). Классический GRBL на "$I" в Jog/Run/Hold/Home отвечает
+    // "error:8" - это НЕ тишина: soft reset 0x18 посреди торможения джога = ALARM и потеря позиции, поэтому его не шлём.
+    bool alive = false;
     auto sendIAndRead = [&](int timeoutMs, std::string& verLine, std::string& optLine) -> bool {
         verLine.clear();
         optLine.clear();
@@ -1278,7 +1281,11 @@ int HandlePing(GrblLink& L, const GrblArgs& a, GrblResult& r)
                 r.addDebug(L"grbl ping rx[" + std::to_wstring(rxLineCount) + L"]: " + A2W(line));
             if (line.find("[VER:") != std::string::npos) verLine = line;
             else if (line.find("[OPT:") != std::string::npos) optLine = line;
+            if (line.compare(0, 5, "error") == 0 || line.compare(0, 5, "ALARM") == 0 || (!line.empty() && line[0] == '<') ||
+                line.find("ok") != std::string::npos)
+                alive = true;
             if (!verLine.empty()) break;                                   // [VER:] есть - остальные 18+ строк не ждём
+            if (line.compare(0, 5, "error") == 0) break;   // error:8 (занят) - ответа с версией не будет
             if (line.find("ok") != std::string::npos && verLine.empty()) break;   // "ok" без [VER:] - не GRBL или старая прошивка
         }
         r.addDebug(L"grbl ping: read " + std::to_wstring(rxLineCount) + L" lines, verLine=" +
@@ -1289,9 +1296,22 @@ int HandlePing(GrblLink& L, const GrblArgs& a, GrblResult& r)
     std::string verLine, optLine;
     bool ok = sendIAndRead(1500, verLine, optLine);
 
+    if (!ok && alive)
+    {
+        // Станок на связи, но $I не принят (занят: джог/ход/пауза/homing). Связь есть, версия неизвестна: успех с busy=1
+        // (а не cnc_err_busy: подключение модуля не должно срываться из-за торможения джога). Без сброса.
+        r.addDebug(L"grbl ping: controller answered but no [VER:] (busy: error:8 / status / ok) - no soft reset");
+        LinkFin(L, false);
+        r.setI("sent", 1);
+        r.setI("received", 1);
+        r.setB("foundPos", false);
+        r.setB("pingBusy", true);
+        return r.success();
+    }
+
     if (!ok && !L.abort.load())
     {
-        r.addDebug(L"grbl ping: no [VER:] on first $I. Trying Ctrl-X soft reset...");
+        r.addDebug(L"grbl ping: no [VER:] on first $I (total silence). Trying Ctrl-X soft reset...");
         char softReset = 0x18;
         if (CncGrblSerialWrite(L.dev, &softReset, 1, error))
         {
@@ -2210,8 +2230,18 @@ void GrblJobPause(GrblLink& L, GrblJob& J, bool pause)
 {
     if (J.done.load() || J.cancelled.load()) return;
     J.paused.store(pause);
-    unsigned char b = pause ? (unsigned char)'!' : (unsigned char)'~';
-    GrblRtWrite(L, &b, 1);
+    // Пауза = "!" + 0x9E (Toggle Spindle Stop, действует в Hold: гасит нагрев/шпиндель/лазер); продолжение = "~"
+    // (GRBL 1.1 сам возвращает шпиндель после spindle-stop-override). Для всех модулей (решение 06.12.2026).
+    if (pause)
+    {
+        unsigned char b[2] = { (unsigned char)'!', (unsigned char)0x9E };
+        GrblRtWrite(L, b, 2);
+    }
+    else
+    {
+        unsigned char b = '~';
+        GrblRtWrite(L, &b, 1);
+    }
 }
 
 namespace {
@@ -2246,6 +2276,7 @@ int GrblJobRun(GrblLink& L, GrblJob& J)
     }
 
     std::deque<int> infl;               // длины ушедших и ещё не подтверждённых строк
+    std::deque<size_t> inflIdx;         // их номера в J.lines (для текста ошибки stopOnError)
     int inflBytes = 0;
     std::string rx;
     DWORD lastRx = GetTickCount();
@@ -2257,16 +2288,24 @@ int GrblJobRun(GrblLink& L, GrblJob& J)
         if (line.empty()) return;
         if (line == "ok")
         {
-            if (!infl.empty()) { inflBytes -= infl.front(); infl.pop_front(); }
+            if (!infl.empty()) { inflBytes -= infl.front(); infl.pop_front(); inflIdx.pop_front(); }
             J.okCount.fetch_add(1);
             freshIdle = false;
         }
         else if (line.compare(0, 5, "error") == 0)
         {
-            if (!infl.empty()) { inflBytes -= infl.front(); infl.pop_front(); }
+            size_t badIdx = (size_t)-1;
+            if (!infl.empty()) { inflBytes -= infl.front(); infl.pop_front(); badIdx = inflIdx.front(); inflIdx.pop_front(); }
             J.errCount.fetch_add(1);
             { std::lock_guard<std::mutex> g(J.mx); J.lastError = line; }
             freshIdle = false;
+            // stopOnError: первая error:N срывает задание (hold + 0x18 ниже), а не пропускается
+            if (J.stopOnError && alarmText.empty())
+            {
+                alarmText = "GRBL: " + line;
+                if (badIdx < J.lines.size())
+                    alarmText += " (строка " + std::to_string(badIdx + 1) + ": " + J.lines[badIdx].substr(0, 60) + ")";
+            }
             // error:9 - G-code заблокирован (ALARM / станок не разблокирован): остальные строки получат то же, не гнать их
             if (line.compare(0, 7, "error:9") == 0 && alarmText.empty())
                 alarmText = "GRBL: " + line + " (станок заблокирован, нужна разблокировка)";
@@ -2379,6 +2418,7 @@ int GrblJobRun(GrblLink& L, GrblJob& J)
             break;
         }
         infl.push_back(need);
+        inflIdx.push_back(i);
         inflBytes += need;
         J.inflightBytes.store(inflBytes);
         J.execNum.fetch_add(1);
@@ -2411,6 +2451,20 @@ int GrblJobRun(GrblLink& L, GrblJob& J)
         std::wstring e;
         Sleep(500);                                  // feed hold уже ушёл, дать станку остановиться
         char reset = 0x18;
+        GrblRtWrite(L, &reset, 1);
+        Sleep(200);
+        CncGrblSerialPurgeRx(dev);
+    }
+
+    // Срыв (error:9, stopOnError, ALARM, 15 с тишины), порт/сокет жив: снять нагрев/шпиндель - hold + 0x18.
+    // Потеря связи - как раньше (писать некуда).
+    if (abortedByFault && !linkLost)
+    {
+        J.phase.store(GJ_STOPPING);
+        unsigned char hold = '!';
+        GrblRtWrite(L, &hold, 1);
+        Sleep(300);
+        unsigned char reset = 0x18;
         GrblRtWrite(L, &reset, 1);
         Sleep(200);
         CncGrblSerialPurgeRx(dev);

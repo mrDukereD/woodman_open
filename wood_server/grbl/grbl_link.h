@@ -159,6 +159,7 @@ struct GrblJob
     std::atomic<int> phase{ GJ_IDLE };
     std::atomic<bool> cancelled{ false };
     std::atomic<bool> paused{ false };
+    bool stopOnError = false;             // первая "error:N" срывает задание (JobFail + hold + 0x18); по умолчанию строка пропускается
     std::atomic<bool> done{ false };
     std::atomic<bool> failed{ false };    // сорвалось не по Отмене (потеря связи, ALARM, сброс станка)
     std::atomic<int> execNum{ 0 };        // отправлено строк
@@ -191,7 +192,8 @@ bool GrblJobSplit(const std::string& gcode, GrblJob& J);
 // Выполнить задание до конца (блокирует поток). Порт L.dev должен быть открыт, это COM. Всегда ставит J.done.
 // Возвращает 1, если дошло до конца или отменено; 0 при срыве (J.failed).
 int  GrblJobRun(GrblLink& L, GrblJob& J);
-// Из других потоков: Отмена ("!" сразу, дальше поток сам: сброс 0x18, $X, G0 X0 Y0) и Пауза/Продолжить ("!" / "~").
+// Из других потоков: Отмена ("!" сразу, дальше поток сам: 0x18; без $X и без возврата в ноль) и Пауза/Продолжить
+// (пауза = "!" + 0x9E - гасит нагрев/шпиндель; продолжение = "~").
 void GrblJobCancel(GrblLink& L, GrblJob& J);
 // SD-задание (J.sd): проверка карты, загрузка, запуск, слежение. Порт L.dev - открытый telnet. Блокирует поток, всегда ставит J.done.
 int  GrblJobRunSd(GrblLink& L, GrblJob& J);
