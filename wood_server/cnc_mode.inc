@@ -1,4 +1,4 @@
-﻿// Режим `wood_server cnc` - хост связи со станком GRBL (USB). Отдельный процесс того же exe.
+﻿// Режим `wood_server cnc` - хост связи со станком GRBL (USB и Wi-Fi telnet). Отдельный процесс того же exe.
 // Зачем: Corel не висит на коротких командах (порт держит хост, статус "?" опрашивается в фоне), а задание (этап 2)
 // переживёт закрытие/падение Corel. Решения - Repo\todo_cnc.txt, раздел «ТРАНСПОРТ GRBL ВНЕ COREL».
 //
@@ -6,6 +6,8 @@
 // плоского JSON (GrblArgs) -> строка JSON (GrblResult). Ключ "cmd" - команда, "waitMs" - сколько ждать ответ.
 // Команды: hello, status, disconnect, shutdown, reset_cancel + все короткие GRBL из grbl_link (ping, position, move,
 // jog_start, jog_cancel, reset, origin, start, stop, pause, pulse, home, zprobe, grbl_read, grbl_write, unlock, raw_line).
+// Wi-Fi (controller=grbl-wifi, ip, port): те же команды и то же потоковое задание поверх telnet-сокета (одно открытое
+// соединение на хост); job_start с sdJob=1 - SD-задание FluidNC: файл по HTTP на карту, $SD/Run, слежение (grbl_link GrblJobRunSd).
 // Задание (протокол 2): job_start (поле gcode - весь G-code; title/txtCancel/txtStopping/txtDone/txtClose - тексты окна),
 // job_state (счётчики, состояние, ошибка), job_pause / job_resume / job_cancel. Поток задания - grbl_link (GrblJobRun),
 // окно - cnc_job_window.inc. Пока задание идёт, порт принадлежит ему: short-команды получают cnc_err_busy, кроме
@@ -18,7 +20,7 @@
 
 namespace cncmode {
 
-static const int kProto = 2;                      // версия протокола пайпа (DLL сверяет в hello); 2 - команды job_*
+static const int kProto = 3;                      // версия протокола пайпа (DLL сверяет в hello); 2 - команды job_*, 3 - Wi-Fi и SD-задание
 static const DWORD kIdleExitMs = 180000;          // N = 3 мин без запросов -> отпустить порт и выйти
 static const DWORD kPollMs = 250;                 // опрос "?"
 static const DWORD kCacheFreshMs = 500;           // статус из кэша, пока он свежее
@@ -146,8 +148,8 @@ static DWORD WINAPI jobThread(LPVOID p)
     std::shared_ptr<GrblJob>* sp = (std::shared_ptr<GrblJob>*)p;
     std::shared_ptr<GrblJob> job = *sp;
     delete sp;
-    logf("job: start, %d lines to run", job->totalExec);
-    int rc = GrblJobRun(g_link, *job);
+    logf("job: start, %d lines to run%s", job->totalExec, job->sd ? " (SD file via Wi-Fi)" : "");
+    int rc = job->sd ? GrblJobRunSd(g_link, *job) : GrblJobRun(g_link, *job);
     {
         std::lock_guard<std::mutex> g(job->mx);
         logf("job: end rc=%d cancelled=%d sent=%d ok=%d err=%d%s%s", rc, (int)job->cancelled.load(), job->execNum.load(),
@@ -164,15 +166,81 @@ static DWORD WINAPI jobThread(LPVOID p)
     return 0;
 }
 
+// Имя файла на SD-карте: только [A-Za-z0-9_.-], до 40 знаков; иначе "woodman.nc".
+static std::string sdSafeName(const std::string& in)
+{
+    std::string out;
+    for (size_t i = 0; i < in.size() && out.size() < 40; ++i)
+    {
+        char c = in[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
+            out.push_back(c);
+    }
+    if (out.empty() || out[0] == '.') out = "woodman.nc";
+    return out;
+}
+
+// SD-задание: станок должен стоять (Idle) - загрузка во время движения FluidNC может отбить, запуск поверх чужого файла - тем более.
+static bool sdCheckIdle(GrblResult& r)
+{
+    CncGrblSerialPurgeRx(g_link.dev);
+    std::string statusLine;
+    std::wstring e;
+    if (CncGrblSerialWrite(g_link.dev, "?", 1, e))
+    {
+        DWORD t0 = GetTickCount();
+        while (GetTickCount() - t0 < 1500)
+        {
+            std::string line;
+            if (!CncGrblSerialReadLine(g_link.dev, line, 100)) { if (g_link.dev.s == INVALID_SOCKET) break; continue; }
+            if (!line.empty() && line[0] == '<') { statusLine = line; break; }
+        }
+    }
+    if (statusLine.empty())
+    {
+        GrblLinkClose(g_link);
+        return r.fail(L"cnc_err_timeout", L"GRBL: нет ответа <status>") != 0;
+    }
+    std::string state;
+    double pct = -1.0;
+    CncGrblParseStatus(statusLine, state, pct);
+    if (state != "Idle") return r.fail(L"cnc_err_busy", L"GRBL: станок не в Idle (" + GrblU2W(state) + L")") != 0;
+    return true;
+}
+
 static int startJob(const GrblArgs& a, GrblResult& r)
 {
-    if (GrblIsWifi(a)) return r.fail(L"cnc_err_internal", L"GRBL: Wi-Fi задание хостом не ведётся");
+    bool wifi = GrblIsWifi(a);
+    bool sd = wifi && a.getBool("sdJob", false);
     auto it = a.kv.find("gcode");
     if (it == a.kv.end() || it->second.empty()) return r.fail(L"cnc_err_job_empty", L"GRBL: нет данных G-code");
     auto job = std::make_shared<GrblJob>();
     if (!GrblJobSplit(it->second, *job)) return r.fail(L"cnc_err_job_empty", L"GRBL: нет исполняемых строк");
+    if (wifi && a.text("ip").empty()) return r.fail(L"cnc_err_no_ip", L"ip is required");
     std::wstring err;
     if (!GrblLinkEnsureOpen(g_link, a, r, err)) return r.fail(err);
+    if (sd)
+    {
+        if (!sdCheckIdle(r)) return 0;
+        job->sd = true;
+        job->sdName = sdSafeName(GrblW2U(a.text("sdFileName")));
+        job->sdData = it->second;
+        job->lines.clear();
+        job->lines.shrink_to_fit();
+        job->totalExec = 100;                    // у SD-задания execNum = процент
+        job->host = a.text("ip");
+        job->telnetPort = GrblWifiTelnetPort(a);
+        job->httpPort = a.getInt("httpPort", 80);
+        if (job->httpPort <= 0 || job->httpPort > 65535) job->httpPort = 80;
+        job->txtCheck = a.text("txtCheck");
+        job->txtUpload = a.text("txtUpload");
+        job->txtRun = a.text("txtRun");
+        job->txtHold = a.text("txtHold");
+        job->txtLinkLost = a.text("txtLinkLost");
+        job->txtStopping = a.text("sdStopping");
+        job->label = job->txtCheck;
+        r.setSu("sdFile", "/" + job->sdName);
+    }
     CncGrblSerialPurgeRx(g_link.dev);
     job->onStatus = [](const std::string& line) {
         double x, y, z; bool fx, fy, fz;
@@ -215,6 +283,8 @@ static void fillJobState(GrblResult& r, GrblJob& j)
     r.setB("jobPaused", j.paused.load());
     r.setB("jobCancelled", j.cancelled.load());
     r.setB("jobFailed", j.failed.load());
+    r.setB("jobSd", j.sd);
+    if (j.sd) r.setSu("sdFile", "/" + j.sdName);
     r.setI("jobPhase", j.phase.load());
     r.setI("execNum", j.execNum.load());
     r.setI("totalExec", j.totalExec);
@@ -413,12 +483,6 @@ static GrblResult handleCore(const GrblArgs& a)
         g_link.abort.store(true);          // долгая команда в работе - оборвать
         return runViaQueue(cmd, a, waitMs);
     }
-    if (GrblIsWifi(a))
-    {
-        r.fail(L"cnc_err_internal", L"wifi is not served by the host");
-        return r;
-    }
-
     // position: из кэша, если он свежий; пока порт занят долгой командой - из кэша любого возраста
     if (cmd == "position")
     {

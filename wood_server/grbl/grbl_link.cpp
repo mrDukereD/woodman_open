@@ -4,7 +4,9 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <setupapi.h>
+#include <winhttp.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +19,7 @@
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "winhttp.lib")
 
 // ===============================================================================================
 // Строки и словарь
@@ -2234,9 +2237,9 @@ int GrblJobRun(GrblLink& L, GrblJob& J)
 {
     CncGrblSerialDevice& dev = L.dev;
     J.phase.store(GJ_RUN);
-    if (dev.h == INVALID_HANDLE_VALUE)
+    if (!CncGrblDevIsOpen(dev))
     {
-        JobFail(J, "cnc_err_com", "GRBL: COM-порт не открыт");
+        JobFail(J, "cnc_err_com", "GRBL: порт не открыт");
         J.phase.store(GJ_DONE);
         J.done.store(true);
         return 0;
@@ -2292,6 +2295,19 @@ int GrblJobRun(GrblLink& L, GrblJob& J)
 
     // Принять всё, что пришло (без ожидания), разобрать на строки.
     auto readRx = [&]() {
+        if (dev.s != INVALID_SOCKET)           // Wi-Fi (telnet): без ожидания забрать пришедшее; закрытие станком = потеря связи
+        {
+            bool alive = CncGrblTcpPump(dev, 0);
+            if (!dev.rx.empty())
+            {
+                rx.append(dev.rx);
+                dev.rx.clear();
+                lastRx = GetTickCount();
+            }
+            if (!alive) linkLost = true;
+        }
+        else
+        {
         if (dev.h == INVALID_HANDLE_VALUE) { linkLost = true; return; }
         DWORD errs = 0;
         COMSTAT st;
@@ -2304,6 +2320,7 @@ int GrblJobRun(GrblLink& L, GrblJob& J)
             rx.append(buf, got);
             st.cbInQue -= got;
             lastRx = GetTickCount();
+        }
         }
         size_t p;
         while ((p = rx.find('\n')) != std::string::npos)
@@ -2403,4 +2420,521 @@ int GrblJobRun(GrblLink& L, GrblJob& J)
     J.phase.store(GJ_DONE);
     J.done.store(true);
     return J.failed.load() ? 0 : 1;
+}
+
+// ===============================================================================================
+// SD-задание (FluidNC): HTTP-загрузка файла на SD, разбор ответов станка. Перенесено из cnc.cpp: одна копия на хост и DLL.
+// ===============================================================================================
+// Один HTTP-запрос к веб-серверу станка. Тело = head + data + tail (многомегабайтный
+// файл не склеивается в лишнюю копию). onSent(отправлено, всего) зовётся по ходу
+// записи тела; вернула false - запрос прерывается (отмена).
+bool CncGrblHttp(const std::wstring& host, int port, const wchar_t* verb,
+                        const std::wstring& path, const std::wstring& headers,
+                        const std::string& head, const std::string* data, const std::string& tail,
+                        std::string& respBody, DWORD& status, std::wstring& error,
+                        const std::function<bool(size_t, size_t)>& onSent)
+{
+    respBody.clear();
+    status = 0;
+    error.clear();
+    std::wstring where = host + L":" + std::to_wstring(port);
+    DWORD httpT0 = GetTickCount();
+    struct HttpLog {
+        const wchar_t* verb; const std::wstring& where; const std::wstring& path;
+        size_t sendBytes; DWORD t0; DWORD& status; std::wstring& error; std::string& body;
+        ~HttpLog() {
+            std::wstring m = L"HTTP " + std::wstring(verb) + L" " + where + path +
+                L" sent=" + std::to_wstring((long long)sendBytes) +
+                L" -> " + (error.empty() ? L"status " + std::to_wstring(status) : error) +
+                L" (" + std::to_wstring((unsigned)(GetTickCount() - t0)) + L" ms)";
+            CncWifiLog(m, true);
+            if (!body.empty())
+                CncWifiLogA("HTTP body[" + std::to_string(body.size()) + "]: " +
+                            CncWifiLogEsc(body.data(), body.size() > 600 ? 600 : body.size()), true);
+        }
+    } httpLog{ verb, where, path, head.size() + (data ? data->size() : 0) + tail.size(),
+               httpT0, status, error, respBody };
+    HINTERNET hSes = WinHttpOpen(L"woodman", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSes) { error = L"HTTP: WinHttpOpen " + std::to_wstring(GetLastError()); return false; }
+    WinHttpSetTimeouts(hSes, 3000, 3000, 30000, 30000);
+    HINTERNET hCon = WinHttpConnect(hSes, host.c_str(), (INTERNET_PORT)port, 0);
+    HINTERNET hReq = hCon ? WinHttpOpenRequest(hCon, verb, path.c_str(), nullptr,
+                                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0) : nullptr;
+    bool ok = false;
+    if (!hReq)
+    {
+        error = L"HTTP: " + where + L" (" + std::to_wstring(GetLastError()) + L")";
+    }
+    else
+    {
+        size_t total = head.size() + (data ? data->size() : 0) + tail.size();
+        size_t sentBytes = 0;
+        bool aborted = false;
+        auto writePart = [&](const char* p, size_t n) -> bool {
+            while (n > 0)
+            {
+                DWORD chunk = n > 8192 ? 8192 : (DWORD)n;
+                DWORD written = 0;
+                if (!WinHttpWriteData(hReq, p, chunk, &written) || written == 0) return false;
+                p += written;
+                n -= written;
+                sentBytes += written;
+                if (onSent && !onSent(sentBytes, total)) { aborted = true; return false; }
+            }
+            return true;
+        };
+        BOOL sent = WinHttpSendRequest(hReq,
+            headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+            headers.empty() ? 0 : (DWORD)-1L,
+            WINHTTP_NO_REQUEST_DATA, 0, (DWORD)total, 0);
+        if (!sent)
+        {
+            error = L"HTTP: no answer from " + where + L" (" + std::to_wstring(GetLastError()) + L")";
+        }
+        else if (!writePart(head.data(), head.size()) ||
+                 (data && !writePart(data->data(), data->size())) ||
+                 !writePart(tail.data(), tail.size()))
+        {
+            error = aborted ? std::wstring(L"HTTP: cancelled")
+                            : L"HTTP: send failed (" + std::to_wstring(GetLastError()) + L")";
+        }
+        else if (!WinHttpReceiveResponse(hReq, nullptr))
+        {
+            error = L"HTTP: no response from " + where + L" (" + std::to_wstring(GetLastError()) + L")";
+        }
+        else
+        {
+            DWORD sz = sizeof(status);
+            WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+            for (;;)
+            {
+                DWORD avail = 0;
+                if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
+                std::string part(avail, '\0');
+                DWORD got = 0;
+                if (!WinHttpReadData(hReq, &part[0], avail, &got) || got == 0) break;
+                respBody.append(part.data(), got);
+                if (respBody.size() > (1u << 20)) break;
+            }
+            ok = true;
+        }
+    }
+    if (hReq) WinHttpCloseHandle(hReq);
+    if (hCon) WinHttpCloseHandle(hCon);
+    WinHttpCloseHandle(hSes);
+    return ok;
+}
+
+// Значение "key" в JSON-ответе FluidNC на [from, to) - строкой, без кавычек.
+// Разбор нарочно примитивный: ответ плоский и известный. valEnd - конец значения.
+bool CncJsonFindValue(const std::string& js, const char* key, size_t from, size_t to,
+                             std::string& val, size_t* valEnd)
+{
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = js.find(pat, from);
+    if (p == std::string::npos || p >= to) return false;
+    p = js.find(':', p + pat.size());
+    if (p == std::string::npos || p >= to) return false;
+    ++p;
+    while (p < js.size() && (js[p] == ' ' || js[p] == '\t')) ++p;
+    if (p < js.size() && js[p] == '"')
+    {
+        ++p;
+        size_t e = js.find('"', p);
+        if (e == std::string::npos) return false;
+        val = js.substr(p, e - p);
+        if (valEnd) *valEnd = e + 1;
+        return true;
+    }
+    size_t e = js.find_first_of(",}]", p);
+    if (e == std::string::npos) e = js.size();
+    val = js.substr(p, e - p);
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\r' || val.back() == '\n')) val.pop_back();
+    if (valEnd) *valEnd = e;
+    return true;
+}
+
+// "123456" -> точно; "12.3 KB" / "1.2 MB" -> примерно (так FluidNC пишет total/used).
+bool CncParseSizeText(const std::string& s, double& bytes, bool& exact)
+{
+    bytes = 0.0;
+    exact = false;
+    const char* p = s.c_str();
+    char* end = nullptr;
+    double v = strtod(p, &end);
+    if (end == p) return false;
+    std::string u;
+    for (const char* q = end; *q; ++q)
+    {
+        char c = *q;
+        if (c == ' ' || c == '\t') continue;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        u.push_back(c);
+    }
+    if (u.empty() || u == "B") { bytes = v; exact = (v == floor(v)); return true; }
+    if (u == "KB" || u == "K") { bytes = v * 1024.0; return true; }
+    if (u == "MB" || u == "M") { bytes = v * 1024.0 * 1024.0; return true; }
+    if (u == "GB" || u == "G") { bytes = v * 1024.0 * 1024.0 * 1024.0; return true; }
+    return false;
+}
+
+// Размер файла fileName (без "/") в JSON-списке SD. false - файла нет.
+bool CncGrblSdFindFile(const std::string& js, const std::string& fileName,
+                              double& size, bool& exact)
+{
+    size_t pos = 0;
+    for (;;)
+    {
+        std::string name;
+        size_t after = 0;
+        if (!CncJsonFindValue(js, "name", pos, js.size(), name, &after)) return false;
+        size_t objStart = js.rfind('{', after);
+        if (objStart == std::string::npos) objStart = 0;
+        size_t objEnd = js.find('}', after);
+        if (objEnd == std::string::npos) objEnd = js.size();
+        if (_stricmp(name.c_str(), fileName.c_str()) == 0)
+        {
+            std::string sz;
+            return CncJsonFindValue(js, "size", objStart, objEnd, sz, nullptr) &&
+                   CncParseSizeText(sz, size, exact);
+        }
+        pos = after;
+    }
+}
+
+// "<Run|MPos:...|FS:...|SD:12.34,/woodman.nc>" -> state "Run", pct 12.34.
+// Формат поля прогресса FluidNC (jc->_progress) по исходникам не найден: ищем
+// "SD:" / "LocalFS:" и берём число. Поля нет -> pct < 0.
+void CncGrblParseStatus(const std::string& line, std::string& state, double& pct)
+{
+    state.clear();
+    pct = -1.0;
+    size_t b = line.find('<');
+    if (b == std::string::npos) return;
+    size_t e = line.find_first_of("|>", b + 1);
+    if (e == std::string::npos) return;
+    state = line.substr(b + 1, e - b - 1);
+    size_t colon = state.find(':');      // "Hold:0", "Door:1"
+    if (colon != std::string::npos) state = state.substr(0, colon);
+    static const char* keys[] = { "|SD:", "|LocalFS:", "|Localfs:" };
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k)
+    {
+        size_t p = line.find(keys[k]);
+        if (p == std::string::npos) continue;
+        pct = atof(line.c_str() + p + strlen(keys[k]));
+        if (pct < 0.0) pct = 0.0;
+        break;
+    }
+}
+std::wstring CncGrblMmSs(DWORD ms)
+{
+    DWORD s = ms / 1000;
+    wchar_t buf[32];
+    swprintf_s(buf, 32, L"%u:%02u", (unsigned)(s / 60), (unsigned)(s % 60));
+    return buf;
+}
+
+// ---- SD-задание GRBL по Wi-Fi (FluidNC), в хосте ----
+// Файл не стримится построчно: обрыв посреди потока = станок доедает буфер и встаёт с включённым M3. Как у 3Д-принтеров:
+// файл целиком по HTTP на SD-карту станка, сверка размера, запуск $SD/Run, дальше только слежение по telnet ("?" раз в ~300 мс).
+// По исходникам FluidNC (WebUIServer.cpp / FileCommands.cpp / Job.cpp):
+//  - POST /upload = SD; имя файла, начинающееся с "/", берётся как есть; размер - поле "<полное имя>S";
+//  - GET /upload?path=/ - JSON: files[{name,size}], total/used - строками;
+//  - $SD/Run отвечает "ok" только когда файл ДОРАБОТАЛ (ack отложен).
+// СТОП = только остановка (решение 06.12.2026): "!" и 0x18, без $X и без возврата в ноль.
+int GrblJobRunSd(GrblLink& L, GrblJob& J)
+{
+    CncGrblSerialDevice& dev = L.dev;
+    J.phase.store(GJ_RUN);
+    auto finish = [&]() -> int {
+        J.phase.store(GJ_DONE);
+        J.done.store(true);
+        return J.failed.load() ? 0 : 1;
+    };
+    auto setLabel = [&](const std::wstring& s) { std::lock_guard<std::mutex> g(J.mx); J.label = s; };
+    auto setBar = [&](int pct) {
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        J.barPos.store(pct);
+        J.execNum.store(pct);
+    };
+    auto log = [&](const std::wstring& s) { CncWifiLog(L"SD " + s, true); };
+    auto fail = [&](const char* code, const std::wstring& text) {
+        CncWifiLog(L"SD FAIL " + GrblU2W(code) + L": " + text, true);
+        JobFail(J, code, GrblW2U(text));
+    };
+    CncWifiLog(L"SD job: file /" + GrblU2W(J.sdName) + L", " + std::to_wstring((long long)J.sdData.size()) +
+               L" bytes, http port " + std::to_wstring(J.httpPort), true);
+    const std::string empty;
+    std::string body;
+    DWORD status = 0;
+    std::wstring err;
+
+    // --- 1. Карта на месте и места хватает ---
+    setLabel(J.txtCheck);
+    if (!CncGrblHttp(J.host, J.httpPort, L"GET", L"/upload?path=/", L"", empty, nullptr, empty, body, status, err, nullptr))
+    {
+        fail("cnc_err_http", L"GRBL Wi-Fi: " + err);
+        return finish();
+    }
+    log(L"sd list: http " + std::to_wstring(status) + L" " + GrblU2W(body.substr(0, 300)));
+    if (status != 200 || body.find("\"files\"") == std::string::npos)
+    {
+        fail("cnc_err_sd_none", L"GRBL Wi-Fi: SD-карта не отвечает (HTTP " + std::to_wstring(status) + L")");
+        return finish();
+    }
+    {
+        std::string tv, uv;
+        double t = 0.0, u = 0.0;
+        bool ex = false;
+        if (CncJsonFindValue(body, "total", 0, body.size(), tv, nullptr) &&
+            CncJsonFindValue(body, "used", 0, body.size(), uv, nullptr) &&
+            CncParseSizeText(tv, t, ex) && CncParseSizeText(uv, u, ex) && t > 0.0)
+        {
+            double oldSize = 0.0;
+            bool oldExact = false;
+            if (CncGrblSdFindFile(body, J.sdName, oldSize, oldExact)) u -= oldSize;   // файл с тем же именем перезапишется
+            if (t - u < (double)J.sdData.size() + 4096.0)
+            {
+                fail("cnc_err_sd_full", L"GRBL Wi-Fi: на SD мало места (" + GrblU2W(tv) + L", занято " + GrblU2W(uv) + L")");
+                return finish();
+            }
+        }
+    }
+    if (J.cancelled.load()) return finish();
+
+    // --- 2. Загрузка ---
+    const std::string boundary = "----woodmanGrblSdBoundary7d1f";
+    const std::string full = "/" + J.sdName;
+    const std::string sizeStr = std::to_string(J.sdData.size());
+    std::string head =
+        "--" + boundary + "\r\n"
+        "Content-Disposition: form-data; name=\"path\"\r\n\r\n"
+        "/\r\n"
+        "--" + boundary + "\r\n"
+        "Content-Disposition: form-data; name=\"" + full + "S\"\r\n\r\n" +
+        sizeStr + "\r\n"
+        "--" + boundary + "\r\n"
+        "Content-Disposition: form-data; name=\"" + J.sdName + "S\"\r\n\r\n" +
+        sizeStr + "\r\n"
+        "--" + boundary + "\r\n"
+        "Content-Disposition: form-data; name=\"myfile[]\"; filename=\"" + full + "\"\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n";
+    std::string tail = "\r\n--" + boundary + "--\r\n";
+    std::wstring hdr = L"Content-Type: multipart/form-data; boundary=" + GrblU2W(boundary);
+    int lastPct = -1;
+    auto onSent = [&](size_t sent, size_t total) -> bool {
+        int pct = total ? (int)((double)sent * 100.0 / (double)total) : 100;
+        if (pct != lastPct)
+        {
+            lastPct = pct;
+            setBar(pct);
+            setLabel(J.txtUpload + L" " + std::to_wstring(pct) + L"%");
+        }
+        return !J.cancelled.load();
+    };
+    setBar(0);
+    setLabel(J.txtUpload + L" 0%");
+    if (!CncGrblHttp(J.host, J.httpPort, L"POST", L"/upload", hdr, head, &J.sdData, tail, body, status, err, onSent))
+    {
+        if (J.cancelled.load()) return finish();
+        fail("cnc_err_sd_upload", L"GRBL Wi-Fi: " + err);
+        return finish();
+    }
+    log(L"sd upload: http " + std::to_wstring(status) + L" " + GrblU2W(body.substr(0, 300)));
+    if (status != 200)
+    {
+        fail("cnc_err_sd_upload", L"GRBL Wi-Fi: загрузка не принята (HTTP " + std::to_wstring(status) + L")");
+        return finish();
+    }
+
+    // --- 3. Сверка: файл на карте и размер тот же ---
+    setLabel(J.txtCheck);
+    if (!CncGrblHttp(J.host, J.httpPort, L"GET", L"/upload?path=/", L"", empty, nullptr, empty, body, status, err, nullptr))
+    {
+        fail("cnc_err_http", L"GRBL Wi-Fi: " + err);
+        return finish();
+    }
+    {
+        double listed = 0.0;
+        bool exact = false;
+        if (!CncGrblSdFindFile(body, J.sdName, listed, exact))
+        {
+            fail("cnc_err_sd_upload", L"GRBL Wi-Fi: после загрузки файла нет на SD: " + GrblU2W(full));
+            return finish();
+        }
+        double actual = (double)J.sdData.size();
+        bool same = exact ? (listed == actual) : (fabs(listed - actual) <= actual * 0.01 + 1024.0);
+        log(L"sd verify: listed=" + std::to_wstring((long long)listed) + L" actual=" + GrblU2W(sizeStr));
+        if (!same)
+        {
+            fail("cnc_err_sd_upload", L"GRBL Wi-Fi: размер на SD " + std::to_wstring((long long)listed) +
+                 L" вместо " + GrblU2W(sizeStr));
+            return finish();
+        }
+    }
+    if (J.cancelled.load()) return finish();
+
+    // --- 4. Запуск. "ok" придёт только по окончании файла (ack отложен) ---
+    {
+        std::string runCmd = "$SD/Run=" + full + "\r\n";
+        CncGrblSerialPurgeRx(dev);
+        if (!GrblRtWrite(L, runCmd.data(), (DWORD)runCmd.size()))
+        {
+            fail("cnc_err_net", L"GRBL Wi-Fi: не удалось отправить запуск файла (нет связи)");
+            return finish();
+        }
+        log(L"sd run: " + GrblU2W(runCmd.substr(0, runCmd.size() - 2)));
+    }
+    J.sdStarted.store(true);
+    setBar(0);
+
+    // --- 5. Слежение ---
+    DWORD runStart = GetTickCount();
+    DWORD lastReply = runStart;
+    DWORD lastReconnect = 0;
+    bool seenActive = false, finishedOk = false, linkLost = false;
+    int idleCount = 0;
+    for (;;)
+    {
+        DWORD now = GetTickCount();
+
+        if (linkLost)
+        {
+            setLabel(J.cancelled.load() ? J.txtStopping + L" " + J.txtLinkLost : J.txtLinkLost);
+            if (now - lastReconnect < 2000) { Sleep(100); continue; }
+            lastReconnect = now;
+            std::wstring rerr;
+            EnterCriticalSection(&L.cs);
+            bool ok = CncGrblTcpOpen(dev, J.host, J.telnetPort, 1500, rerr);
+            LeaveCriticalSection(&L.cs);
+            if (!ok) { Sleep(100); continue; }
+            log(L"sd: reconnected");
+            linkLost = false;
+            lastReply = GetTickCount();
+            if (J.cancelled.load())          // «Стоп» нажали без связи - "!" тогда не ушёл
+            {
+                unsigned char b = '!';
+                GrblRtWrite(L, &b, 1);
+            }
+            continue;
+        }
+
+        if (J.cancelled.load())
+        {
+            // hold уже ушёл (GrblJobCancel): плавно встать, сброс (снимает и SD-задание). Без $X и без возврата в ноль.
+            setLabel(J.txtStopping);
+            J.phase.store(GJ_STOPPING);
+            unsigned char hold = '!';
+            GrblRtWrite(L, &hold, 1);
+            Sleep(500);
+            unsigned char reset = 0x18;
+            GrblRtWrite(L, &reset, 1);
+            Sleep(300);
+            CncGrblSerialPurgeRx(dev);
+            log(L"sd: cancelled (hold + reset)");
+            return finish();
+        }
+
+        bool alive = GrblRtWrite(L, "?", 1);
+
+        std::string state, statusLine;
+        double pct = -1.0;
+        bool gotStatus = false;
+        DWORD pollStart = GetTickCount();
+        while (alive && GetTickCount() - pollStart < 300)
+        {
+            std::string line;
+            if (!CncGrblSerialReadLine(dev, line, 50))
+            {
+                if (dev.s == INVALID_SOCKET) { alive = false; break; }
+                continue;
+            }
+            if (!line.empty() && line[0] == '<')
+            {
+                CncGrblParseStatus(line, state, pct);
+                statusLine = line;
+                gotStatus = true;
+                lastReply = GetTickCount();
+                break;
+            }
+            if (line == "ok")
+            {
+                finishedOk = true;   // отложенный ack $SD/Run = файл доработал
+                log(L"sd: ok (file finished)");
+            }
+            else if (line.compare(0, 6, "error:") == 0 || line.compare(0, 6, "ALARM:") == 0)
+            {
+                log(L"sd rx: " + GrblU2W(line));
+                if (!seenActive && line.compare(0, 6, "error:") == 0)
+                {
+                    fail("cnc_err_sd_run", L"GRBL Wi-Fi: станок не запустил файл: " + GrblU2W(line));
+                    return finish();
+                }
+            }
+            else if (!line.empty() && line[0] == '[')
+            {
+                log(L"sd rx: " + GrblU2W(line));
+            }
+        }
+
+        now = GetTickCount();
+        if (!alive || now - lastReply > 3000)
+        {
+            // Задание продолжается на станке - только пропала связь.
+            log(L"sd: link lost");
+            EnterCriticalSection(&L.cs);
+            CncGrblSerialClose(dev);
+            LeaveCriticalSection(&L.cs);
+            linkLost = true;
+            lastReconnect = now;
+            continue;
+        }
+        if (!gotStatus) continue;
+        J.machState.store(state.empty() ? (char)0 : state[0]);
+        { std::lock_guard<std::mutex> g(J.mx); J.statusLine = statusLine; }
+        if (J.onStatus) J.onStatus(statusLine);
+
+        if (state == "Alarm")
+        {
+            fail("cnc_err_alarm", L"GRBL Wi-Fi: станок в аварии (Alarm)");
+            return finish();
+        }
+        bool active = pct >= 0.0 || state == "Run" || state == "Hold" || state == "Jog" ||
+                      state == "Home" || state == "Door";
+        if (active)
+        {
+            seenActive = true;
+            idleCount = 0;
+        }
+        else if (state == "Idle")
+        {
+            ++idleCount;
+            if ((seenActive || finishedOk) && idleCount >= 2)
+            {
+                setBar(100);
+                log(L"sd: done in " + CncGrblMmSs(now - runStart));
+                return finish();
+            }
+            if (!seenActive && !finishedOk && now - runStart > 5000)
+            {
+                fail("cnc_err_sd_run", L"GRBL Wi-Fi: файл не запустился (станок в Idle)");
+                return finish();
+            }
+        }
+
+        std::wstring lbl = (state == "Hold" ? J.txtHold : J.txtRun);
+        if (pct >= 0.0)
+        {
+            wchar_t pbuf[32];
+            swprintf_s(pbuf, 32, L" %.1f%%", pct);
+            lbl += pbuf;
+            setBar((int)pct);
+        }
+        lbl += L"  " + CncGrblMmSs(now - runStart);
+        setLabel(lbl);
+        Sleep(150);
+    }
 }

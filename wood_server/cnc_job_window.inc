@@ -56,6 +56,7 @@ static LRESULT CALLBACK jwProc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         else if (LOWORD(w) == 1002 && !job->done.load() && !job->cancelled.load())
         {
+            if (job->sd && !job->sdStarted.load()) return 0;                 // SD: пока грузится файл, паузы нет
             bool p = !job->paused.load();
             GrblJobPause(g_link, *job, p);
             SetWindowTextW(g_jwPause, p ? L"▶" : L"❚❚");
@@ -68,10 +69,21 @@ static LRESULT CALLBACK jwProc(HWND h, UINT m, WPARAM w, LPARAM l)
         {
             if (!job->cancelled.load())
             {
-                wchar_t b[128];
-                swprintf(b, _countof(b), L"%d / %d  (ok=%d)", job->execNum.load(), job->totalExec, job->okCount.load());
-                SetWindowTextW(g_jwLabel, b);
-                SendMessageW(g_jwBar, PBM_SETPOS, job->execNum.load(), 0);
+                if (job->sd)                                                   // SD: подпись и процент ведёт поток задания
+                {
+                    std::wstring lb;
+                    { std::lock_guard<std::mutex> g(job->mx); lb = job->label; }
+                    SetWindowTextW(g_jwLabel, lb.c_str());
+                    SendMessageW(g_jwBar, PBM_SETPOS, job->barPos.load(), 0);
+                    EnableWindow(g_jwPause, job->sdStarted.load() ? TRUE : FALSE);
+                }
+                else
+                {
+                    wchar_t b[128];
+                    swprintf(b, _countof(b), L"%d / %d  (ok=%d)", job->execNum.load(), job->totalExec, job->okCount.load());
+                    SetWindowTextW(g_jwLabel, b);
+                    SendMessageW(g_jwBar, PBM_SETPOS, job->execNum.load(), 0);
+                }
             }
         }
         else
@@ -119,6 +131,7 @@ static DWORD WINAPI jwThread(LPVOID)
     SendMessageW(g_jwLabel, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageW(g_jwPause, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageW(g_jwCancel, WM_SETFONT, (WPARAM)font, TRUE);
+    if (g_jwJob && g_jwJob->sd) EnableWindow(g_jwPause, FALSE);       // до запуска файла паузы нет
     SetTimer(g_jw, 1, 250, nullptr);
     g_jwDoneTick = 0;
     ShowWindow(g_jw, SW_SHOWNOACTIVATE);

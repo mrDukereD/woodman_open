@@ -171,6 +171,19 @@ struct GrblJob
     std::string errCode;                  // cnc_err_* при failed
     std::string statusLine;               // последний "<...>"
     std::function<void(const std::string&)> onStatus;   // каждый принятый статус "<...>"
+
+    // SD-задание GRBL по Wi-Fi (FluidNC): файл целиком по HTTP на SD-карту станка, запуск $SD/Run, дальше слежение по telnet.
+    // Тогда lines пусты, totalExec = 100 (execNum = процент), подпись окна - label (под mx), barPos - 0..100.
+    bool sd = false;
+    std::string sdName;                   // "woodman.nc" (на карте - "/woodman.nc")
+    std::string sdData;                   // файл целиком
+    std::wstring host;                    // ip станка
+    int telnetPort = 23;
+    int httpPort = 80;
+    std::wstring txtCheck, txtUpload, txtRun, txtLinkLost, txtStopping, txtHold;   // тексты ведёт DLL (хост языков не знает)
+    std::atomic<bool> sdStarted{ false }; // файл запущен на станке ($SD/Run)
+    std::atomic<int> barPos{ 0 };
+    std::wstring label;                   // под mx
 };
 
 // Разбить G-code на строки, посчитать исполняемые. false - нет исполняемых строк.
@@ -180,4 +193,18 @@ bool GrblJobSplit(const std::string& gcode, GrblJob& J);
 int  GrblJobRun(GrblLink& L, GrblJob& J);
 // Из других потоков: Отмена ("!" сразу, дальше поток сам: сброс 0x18, $X, G0 X0 Y0) и Пауза/Продолжить ("!" / "~").
 void GrblJobCancel(GrblLink& L, GrblJob& J);
+// SD-задание (J.sd): проверка карты, загрузка, запуск, слежение. Порт L.dev - открытый telnet. Блокирует поток, всегда ставит J.done.
+int  GrblJobRunSd(GrblLink& L, GrblJob& J);
+
+// SD/HTTP-помощники (общие с DLL). onSent(отправлено, всего) - false прерывает запрос.
+bool CncGrblHttp(const std::wstring& host, int port, const wchar_t* verb,
+                 const std::wstring& path, const std::wstring& headers,
+                 const std::string& head, const std::string* data, const std::string& tail,
+                 std::string& respBody, DWORD& status, std::wstring& error,
+                 const std::function<bool(size_t, size_t)>& onSent);
+bool CncJsonFindValue(const std::string& js, const char* key, size_t from, size_t to, std::string& val, size_t* valEnd);
+bool CncParseSizeText(const std::string& s, double& bytes, bool& exact);
+bool CncGrblSdFindFile(const std::string& js, const std::string& fileName, double& size, bool& exact);
+void CncGrblParseStatus(const std::string& line, std::string& state, double& pct);
+std::wstring CncGrblMmSs(DWORD ms);
 void GrblJobPause(GrblLink& L, GrblJob& J, bool pause);
