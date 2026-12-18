@@ -23,7 +23,7 @@
 //                           [--history <файл: JSON-массив прошлых сообщений>] [--tools <файл: JSON-массив функций>]
 //                           [--url <адрес API для openai>] [--model m] [--ref ...]
 //     Диалог с текстовой моделью (chat/completions, без потока). Ответ сервера как есть - response.json в папке
-//     (текст и вызовы функций разбирает докер), status.json {"state":"done"}. http разрешён только на localhost.
+//     (текст и вызовы функций разбирает докер), status.json {"state":"done","ms":время ответа сервера, мс}. http разрешён только на localhost.
 //
 // Ключи API хранятся в --store зашифрованными DPAPI (CryptProtectData: расшифровать может только тот же пользователь
 // Windows на той же машине; копия файла на другом компьютере бесполезна; вредоносная программа того же пользователя
@@ -510,13 +510,16 @@ static int chatRun(const VecArgs& a) {
     string tools;                                                  // описания функций докера
     if (!a.tools.empty() && readFile(a.tools, tools, 512 * 1024)) {
         size_t from = tools.find('['), to = tools.rfind(']');
-        if (from != string::npos && to != string::npos && to > from + 1) body += ",\"tools\":" + tools.substr(from, to - from + 1);
+        if (from != string::npos && to != string::npos && to > from + 1)
+            body += ",\"tools\":" + tools.substr(from, to - from + 1) + ",\"temperature\":0.2";   // вызов функций - без лишней случайности
     }
     body += "}";
     writeStatus(a.dir, "{\"state\":\"send\"}");
     DWORD status = 0;
     string resp;
+    ULONGLONG t0 = GetTickCount64();                               // сколько сервер думал: от отправки до ответа
     bool sent = postRetry(toWide(url).c_str(), key, body, status, resp);
+    ULONGLONG ms = GetTickCount64() - t0;
     SecureZeroMemory(&key[0], key.size());
     if (!sent) return vecFail(a.dir, "net");
 
@@ -530,7 +533,7 @@ static int chatRun(const VecArgs& a) {
         return vecFail(a.dir, st ? httpError(st) : "server", "HTTP " + std::to_string(st) + ": " + msg);
     }
     if (!writeFile(a.dir + L"\\response.json", resp.data(), resp.size())) return vecFail(a.dir, "store");
-    writeStatus(a.dir, "{\"state\":\"done\"}");
+    writeStatus(a.dir, "{\"state\":\"done\",\"ms\":" + std::to_string((unsigned long long)ms) + "}");
     return 0;
 }
 
