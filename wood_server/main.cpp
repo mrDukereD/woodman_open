@@ -1798,6 +1798,7 @@ finished:
 #include "fonts_mode.inc"
 #include "cnc_mode.inc"
 #include "ai_mode.inc"
+#include "orders_mode.inc"
 
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
@@ -1817,6 +1818,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (cmd == L"ai") {                      // ИИ-инструмент докера cat_ai: ключи API пользователя (DPAPI), см. ai_mode.inc
         return aimode::run(argc, argv);
+    }
+    if (cmd == L"orders") {                  // личные заказы laserman.by для докера cat_orders: запросы с ключом, см. orders_mode.inc
+        return ordmode::run(argc, argv);
     }
     if (cmd == L"fonts") {                   // шрифты пользователя для поиска шрифтов: сканирование
         return fonts::run(argc, argv);
