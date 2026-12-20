@@ -804,7 +804,7 @@ done:
     ulog(L"=== update end: rc=" + std::to_wstring(rc) + (errText->empty() ? L"" : L" error: " + *errText));
     {
         string il;
-        if (readFile(tmp + L"\\installer.log", il, 65536)) ulog(L"installer.log:\r\n" + toWide(il));
+        if (readFile(tmp + L"\\installer.log", il, 8u << 20)) ulog(L"installer.log:\r\n" + toWide(il));
     }
     // скачанное: поставилось - больше не нужно; подпись/архив негодные - не оставлять, следующий раз скачается заново
     if (rc == 0 || rc == 61 || rc == 62) clearStage(a.stageDir);

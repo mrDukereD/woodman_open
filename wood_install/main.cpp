@@ -179,6 +179,8 @@ static bool FilesIdentical(const std::wstring& a, const std::wstring& b)
     return same;
 }
 
+static bool g_logCopy = false;         // писать в журнал результат по каждому файлу (установка и откат, не копии)
+
 static bool g_skipIdentical = false;   // установка: одинаковые занятые файлы (IsLockableName) не копируем
 
 // rollback - режим отката: файл с тем же размером и временем записи не трогаем (занятый или нечитаемый
@@ -226,8 +228,9 @@ static bool CopyDirRecursive(const std::wstring& src, const std::wstring& dst, b
         }
         else {
             EnsureDir(dst);
-            if (rollback && SameFileStamp(s, d)) continue;
+            if (rollback && SameFileStamp(s, d)) { if (g_logCopy) LogLine(L"FILE rollback-same: " + d); continue; }
             if (g_skipIdentical && IsLockableName(fd.cFileName) && FilesIdentical(s, d)) { LogLine(L"INFO: unchanged, skipped: " + d); continue; }
+            const bool existed = GetFileAttributesW(d.c_str()) != INVALID_FILE_ATTRIBUTES;
             // "только чтение" у старого файла: CopyFileW поверх него падает с ACCESS_DENIED посреди установки
             const DWORD da = GetFileAttributesW(d.c_str());
             if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(d.c_str(), da & ~FILE_ATTRIBUTE_READONLY);
@@ -235,10 +238,17 @@ static bool CopyDirRecursive(const std::wstring& src, const std::wstring& dst, b
                 const DWORD ce = GetLastError();
                 // занят, но уже такой же (FindLockedFiles его пропустил) - менять нечего
                 if (!rollback && ce == ERROR_SHARING_VIOLATION && FilesIdentical(s, d)) { LogLine(L"INFO: in use but unchanged, skipped: " + d); continue; }
+                if (g_logCopy) LogLine(std::wstring(rollback ? L"FILE rollback-FAIL err " : L"FILE FAIL err ") + std::to_wstring(ce) + L": " + d);
                 SetLastError(ce);
                 LogLine(L"ERROR: CopyDirRecursive - CopyFile failed (err " + std::to_wstring(GetLastError()) + L"): " + s + L" -> " + d);
                 if (!rollback) { FindClose(h); return false; }
                 allOk = false;
+            }
+            else if (g_logCopy) {
+                WIN32_FILE_ATTRIBUTE_DATA a{};
+                unsigned long long sz = 0;
+                if (GetFileAttributesExW(d.c_str(), GetFileExInfoStandard, &a)) sz = ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+                LogLine(std::wstring(rollback ? L"FILE rollback " : (existed ? L"FILE replaced " : L"FILE new ")) + std::to_wstring(sz) + L" B: " + d);
             }
         }
     } while (FindNextFileW(h, &fd));
@@ -1712,7 +1722,10 @@ static int InstallCore(const std::wstring& targetAddons, const InstallOpts& o, s
     if (backupDirOut) *backupDirOut = bdir;
 
     g_skipIdentical = true;
+    g_logCopy = true;
+    LogLine(L"INFO: copy begin: " + src + L" -> " + dstRoot);
     const bool copied = EnsureDir(targetAddons) && CopyDirRecursive(src, dstRoot);
+    LogLine(std::wstring(L"INFO: copy end, ") + (copied ? L"ok" : L"FAILED"));
     g_skipIdentical = false;
     if (!copied) {
         LogLine(L"ERROR: Copy failed.");
@@ -1722,6 +1735,7 @@ static int InstallCore(const std::wstring& targetAddons, const InstallOpts& o, s
             // затем возвращаем файлы из копии поверх.
             RemoveReleaseOnlyFiles(src, bdir + L"\\wpanel", dstRoot);
             const bool rolled = CopyDirRecursive(bdir + L"\\wpanel", dstRoot, true);
+            g_logCopy = false;
             MarkBackupFailed(bdir);
             if (backupDirOut) *backupDirOut = bdir;
             PruneAutoBackups(o.keep);
@@ -1733,6 +1747,7 @@ static int InstallCore(const std::wstring& targetAddons, const InstallOpts& o, s
         return 6;
     }
 
+    g_logCopy = false;
     // cleanup like PS
     DeleteIfExists(dstRoot + L"\\gbx\\box simple.js");
     DeleteIfExists(dstRoot + L"\\gbx\\box simple");
