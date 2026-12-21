@@ -361,6 +361,28 @@ static double codeVer() {
     for (auto f : files) { double m; if (fileInfo(g_code + f, &m, nullptr)) mx = std::max(mx, m); }
     return mx;
 }
+// Токен и порт сервера просмотра - ОДИН файл на весь докер, не по рабочим папкам генераторов: <родитель --work>\render\viewer.session
+// (рядом с рабочей папкой 3Д-сборщика). Иначе сервер, поднятый одним генератором, для другого отвечает 403 и держит порт.
+static wstring sessionFile() {
+    wstring wk = g_work;
+    while (wk.size() > 3 && (wk.back() == L'\\' || wk.back() == L'/')) wk.pop_back();
+    size_t cut = wk.find_last_of(L"\\/");
+    wstring dir = cut == wstring::npos ? wk : wk.substr(0, cut) + L"\\render";
+    makeDirs(dir);
+    return dir + L"\\viewer.session";
+}
+// Какую рабочую папку обслуживает сервер: число в /status. Живой сервер чужой папки заменяется.
+static double workId() {
+    wstring w = g_work;
+    while (w.size() > 3 && (w.back() == L'\\' || w.back() == L'/')) w.pop_back();
+    unsigned long long h = 1469598103934665603ULL;
+    for (wchar_t c : w) {
+        if (c == L'/') c = L'\\';
+        if (c >= L'A' && c <= L'Z') c += 32;
+        h = (h ^ (unsigned long long)c) * 1099511628211ULL;
+    }
+    return (double)(h & 0xFFFFFFFFFFFFULL);
+}
 static bool safeOutName(const string& n);
 static string versionJson() {
     Svg svg = newestSvg();
@@ -881,7 +903,7 @@ static void handle(SOCKET s, Req& rq) {
         LONG64 lp = g_lastPing;
         bool alive = lp && (ULONGLONG)GetTickCount64() - (ULONGLONG)lp < 8000;
         return replyJson(s, 200, string("{\"viewerAlive\":") + (alive ? "true" : "false") + ",\"code\":" + fmtNum(codeVer()) +
-                                     ",\"started\":" + fmtNum(g_startVer) + "}", extra);
+                                     ",\"started\":" + fmtNum(g_startVer) + ",\"work\":" + fmtNum(workId()) + "}", extra);
     }
     if (path == "/quit") {
         replyJson(s, 200, "{\"ok\":true}", extra);
@@ -1600,9 +1622,9 @@ static void openWindow(const wstring& url) {
     INT_PTR sh = (INT_PTR)ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     if (sh <= 32) logLine("окно просмотра: ShellExecute не открыл адрес, код " + std::to_string((long long)sh));
 }
-static bool readSession(int* port, string* token) {          // work\viewer.session: порт и токен живого сервера просмотра
+static bool readSession(int* port, string* token) {          // render\viewer.session (общий): порт и токен живого сервера просмотра
     string t;
-    if (!readFile(g_work + L"\\viewer.session", t, 4096)) return false;
+    if (!readFile(sessionFile(), t, 4096)) return false;
     int p = atoi(t.c_str());
     size_t sp = t.find(' ');
     if (p <= 0 || sp == string::npos) return false;
@@ -1616,7 +1638,7 @@ static int openViewer(int port) {
     int sp; string tk;
     if (readSession(&sp, &tk) && sp == port) token = tk;
     int st = token.empty() ? 0 : httpGet(port, "/status?k=" + token, &body);
-    if (st == 200 && jsonNum(body, "started") != codeVer()) {   // сервер остался от прошлой версии кода - просим уйти
+    if (st == 200 && (jsonNum(body, "started") != codeVer() || jsonNum(body, "work") != workId())) {   // сервер от прошлой версии кода или чужой рабочей папки (другой генератор) - просим уйти
         httpGet(port, "/quit?k=" + token, nullptr);
         for (int i = 0; i < 15 && st == 200; i++) { Sleep(200); st = httpGet(port, "/status?k=" + token, nullptr); }
         logLine("Viewer: старый сервер заменён новым.");
@@ -1625,7 +1647,7 @@ static int openViewer(int port) {
     if (st != 200) {
         token = randomToken();
         string line = std::to_string(port) + " " + token;
-        writeFile(g_work + L"\\viewer.session", line.data(), line.size());
+        writeFile(sessionFile(), line.data(), line.size());
         wstring cmd = L"\"" + selfPath() + L"\" serve --code \"" + g_code + L"\" --work \"" + g_work + L"\" --port " + std::to_wstring(port) + L" --token " + toWide(token);
         HANDLE hp, hj;
         bool ok = spawnJob(cmd, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB, &hp, &hj);
