@@ -1470,7 +1470,29 @@ static void logEnvOnce() {
         logLine("окружение: видеоадаптер " + toUtf8(wstring(dd.DeviceString)) + " [" + toUtf8(wstring(dd.DeviceID)) + "]" + ((dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) ? " основной" : ""));
     }
     auto br = findBrowsers();
-    if (br.empty()) logLine("окружение: браузер Chrome / Edge не найден");
+    if (br.empty()) {
+        logLine("окружение: браузер Chrome / Edge не найден, что проверялось:");
+        wstring bp; int bt = readBrowserTxt(&bp);
+        logLine(string("  browser.txt: ") + (bt == 0 ? "файла нет" : bt == 1 ? "пустой" : ("путь " + toUtf8(bp) + (exists(bp) ? ", файл есть" : ", файла по этому пути нет")).c_str()));
+        wstring cp = envVar(L"CHROME_PATH");
+        logLine("  CHROME_PATH: " + (cp.empty() ? string("не задана") : toUtf8(cp) + (exists(cp) ? ", файл есть" : ", файла нет")));
+        const wchar_t* bn[] = { L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA" };
+        const wchar_t* rel[] = { L"\\Google\\Chrome\\Application\\chrome.exe", L"\\Microsoft\\Edge\\Application\\msedge.exe", L"\\Chromium\\Application\\chrome.exe" };
+        for (auto rl : rel) for (auto n : bn) {
+            wstring b = envVar(n);
+            if (b.empty()) { logLine("  " + toUtf8(wstring(n)) + ": переменная окружения пуста, путь " + toUtf8(wstring(rl + 1)) + " не проверен"); continue; }
+            logLine("  " + toUtf8(b + rl) + ": нет");
+        }
+        const wchar_t* ap[] = { L"chrome.exe", L"msedge.exe" };       // только для справки: реестр App Paths (установка в нестандартную папку)
+        HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+        for (auto a : ap) for (HKEY rk : roots) {
+            wstring key = wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\") + a;
+            wchar_t v[MAX_PATH] = {}; DWORD sz = sizeof v;
+            LONG rc = RegGetValueW(rk, key.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, v, &sz);
+            if (rc == ERROR_SUCCESS) logLine("  реестр App Paths " + string(rk == HKEY_LOCAL_MACHINE ? "HKLM " : "HKCU ") + toUtf8(wstring(a)) + ": " + toUtf8(wstring(v)) + (exists(v) ? ", файл есть (панель по реестру не ищет, положите путь в browser.txt)" : ", файла нет"));
+            else logLine("  реестр App Paths " + string(rk == HKEY_LOCAL_MACHINE ? "HKLM " : "HKCU ") + toUtf8(wstring(a)) + ": записи нет");
+        }
+    }
     for (auto& p : br) { string v = fileVersion(p); logLine("окружение: браузер " + toUtf8(p) + ", версия " + (v.empty() ? string("?") : v)); }
 }
 // журнал самого браузера (--enable-logging пишет chrome_debug.log в профиль, профиль после запуска удаляется): строки про ошибки, видеокарту и WebGL - в render.log
