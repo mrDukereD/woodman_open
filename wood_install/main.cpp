@@ -194,6 +194,19 @@ static bool SameFileStamp(const std::wstring& a, const std::wstring& b)
            CompareFileTime(&x.ftLastWriteTime, &y.ftLastWriteTime) == 0;
 }
 
+// "размер, время записи" файла для журнала: "123 B, 2026-12-21 13:14:43" или "нет файла (err N)"
+static std::wstring FileInfoStr(const std::wstring& f)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &a)) return L"нет файла (err " + std::to_wstring(GetLastError()) + L")";
+    unsigned long long sz = ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    FILETIME lf{}; SYSTEMTIME st{};
+    FileTimeToLocalFileTime(&a.ftLastWriteTime, &lf);
+    FileTimeToSystemTime(&lf, &st);
+    wchar_t tb[40];
+    swprintf_s(tb, L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return std::to_wstring(sz) + L" B, " + tb;
+}
 static bool CopyDirRecursive(const std::wstring& src, const std::wstring& dst, bool rollback = false)
 {
     if (!PathFileExistsW(src.c_str())) {
@@ -229,26 +242,27 @@ static bool CopyDirRecursive(const std::wstring& src, const std::wstring& dst, b
         else {
             EnsureDir(dst);
             if (rollback && SameFileStamp(s, d)) { if (g_logCopy) LogLine(L"FILE rollback-same: " + d); continue; }
-            if (g_skipIdentical && IsLockableName(fd.cFileName) && FilesIdentical(s, d)) { LogLine(L"INFO: unchanged, skipped: " + d); continue; }
+            if (g_skipIdentical && IsLockableName(fd.cFileName) && FilesIdentical(s, d)) { LogLine(L"INFO: unchanged, skipped: " + d + L" [" + FileInfoStr(d) + L"]"); continue; }
             const bool existed = GetFileAttributesW(d.c_str()) != INVALID_FILE_ATTRIBUTES;
+            const std::wstring before = g_logCopy ? FileInfoStr(d) : std::wstring();
             // "только чтение" у старого файла: CopyFileW поверх него падает с ACCESS_DENIED посреди установки
             const DWORD da = GetFileAttributesW(d.c_str());
             if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(d.c_str(), da & ~FILE_ATTRIBUTE_READONLY);
             if (!CopyFileW(s.c_str(), d.c_str(), FALSE)) {
                 const DWORD ce = GetLastError();
                 // занят, но уже такой же (FindLockedFiles его пропустил) - менять нечего
-                if (!rollback && ce == ERROR_SHARING_VIOLATION && FilesIdentical(s, d)) { LogLine(L"INFO: in use but unchanged, skipped: " + d); continue; }
-                if (g_logCopy) LogLine(std::wstring(rollback ? L"FILE rollback-FAIL err " : L"FILE FAIL err ") + std::to_wstring(ce) + L": " + d);
+                if (!rollback && ce == ERROR_SHARING_VIOLATION && FilesIdentical(s, d)) { LogLine(L"INFO: in use but unchanged, skipped: " + d + L" [" + FileInfoStr(d) + L"]"); continue; }
+                if (g_logCopy) LogLine(std::wstring(rollback ? L"FILE rollback-FAIL err " : L"FILE FAIL err ") + std::to_wstring(ce) + L": " + d + L"\n      src: " + FileInfoStr(s) + L"\n      dst: " + FileInfoStr(d) + L"  (admin: " + (IsRunningElevated() ? L"yes" : L"no") + L")");
                 SetLastError(ce);
                 LogLine(L"ERROR: CopyDirRecursive - CopyFile failed (err " + std::to_wstring(GetLastError()) + L"): " + s + L" -> " + d);
                 if (!rollback) { FindClose(h); return false; }
                 allOk = false;
             }
             else if (g_logCopy) {
-                WIN32_FILE_ATTRIBUTE_DATA a{};
-                unsigned long long sz = 0;
-                if (GetFileAttributesExW(d.c_str(), GetFileExInfoStandard, &a)) sz = ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
-                LogLine(std::wstring(rollback ? L"FILE rollback " : (existed ? L"FILE replaced " : L"FILE new ")) + std::to_wstring(sz) + L" B: " + d);
+                const std::wstring after = FileInfoStr(d), srcI = FileInfoStr(s);
+                LogLine(std::wstring(rollback ? L"FILE rollback " : (existed ? L"FILE replaced " : L"FILE new ")) + d +
+                        L"\n      src: " + srcI + L"\n      was: " + before + L"\n      now: " + after +
+                        (after == srcI ? L"" : L"\n      !!! MISMATCH: приёмник после копирования не равен источнику"));
             }
         }
     } while (FindNextFileW(h, &fd));
