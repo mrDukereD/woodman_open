@@ -12,7 +12,7 @@ wood_server.exe batch  [--code D] [--work D]
 wood_server.exe view   [--viewer-port N]
 wood_server.exe update ...
 wood_server.exe api    --in <req.json> --out <resp.json> [--timeout 25]
-wood_server.exe fonts scan [--installed] [--dir D] [--sub] [--compare] [--rejected F] --out D
+wood_server.exe fonts scan [--installed] [--dir D] [--sub] [--list <file>] [--compare] [--rejected F] --out D
 wood_server.exe fonts send --list <file> [--rejected F] --out D
 ```
 
@@ -37,7 +37,7 @@ wood_server.exe update --from-stage --stage-dir "<папка>" --addons "<...\Ad
 
 **api** — запасной выход докера к сайту (основной — запрос из самого CorelDRAW, этот режим включается, если он не удался): POST тела из файла на `https://mrwoodman.by/panel_api.php`. Тело должно начинаться с `{"a":"<действие>"`, действие — из закрытого списка (`update_check`, `key`, `update_link`, `update_get`, `stat`, ...). Ответ: `{"net":"ok|timeout|dns|connect|tls|err","http":N,"body":{...}}`. Код выхода: 0 — сайт ответил, 1 — сбой связи, 2 — запрос отвергнут.
 
-**fonts scan** — список шрифтов пользователя для поиска шрифтов: установленные (реестр HKLM и HKCU) и/или из папки (`--sub` — с подпапками), только `.ttf` и `.otf`. В папке шрифты ищутся и внутри zip-архивов (первый уровень; архивы больше 500 МБ пропускаются), путь такого шрифта в списке — `pack.zip|inner/Font.ttf`. Имя читается из таблицы `name` самого файла, повторы по имени убираются. В `--out`: `fonts.tsv` (семейство, начертание, путь) и `status.json` (ход работы). Без `--compare` сети нет. С `--compare` названия шрифтов (не файлы) уходят на `https://ff.mrwoodman.by/api/missing`, и шрифты, которых там нет, пишутся в `missing.tsv`, а если их больше 200 — в `C:\Temp\woodfontlist.txt` для правки вручную.
+**fonts scan** — список шрифтов пользователя для поиска шрифтов: установленные (реестр HKLM и HKCU) и/или из папки (`--sub` — с подпапками), только `.ttf` и `.otf`. В папке шрифты ищутся и внутри zip-архивов (первый уровень; архивы больше 500 МБ пропускаются), путь такого шрифта в списке — `pack.zip|inner/Font.ttf`. Имя читается из таблицы `name` самого файла, повторы по имени убираются. В `--out`: `fonts.tsv` (семейство, начертание, путь) и `status.json` (ход работы). Без `--compare` сети нет. С `--compare` названия шрифтов (не файлы) уходят на `https://ff.mrwoodman.by/api/missing`, и шрифты, которых там нет, пишутся в `C:\Temp\woodfontlist.txt`, а если их не больше 200 — ещё и в `missing.tsv`. С `--list <file>` вместо обхода папок проверяются только шрифты из этого списка (перепроверка).
 
 **fonts send** — файлы шрифтов из списка (путь после последней табуляции в строке) упаковываются в zip (до 90 МБ и 2000 файлов, файлы больше 50 МБ пропускаются) и по одному архиву уходят на `https://ff.mrwoodman.by/api/upload`. После каждого принятого архива его строки убираются из списка, поэтому повторный запуск шлёт только остаток. Запускается докером только после согласия пользователя.
 

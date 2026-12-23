@@ -1,7 +1,9 @@
 // fonts_mode.inc - режим "wood_server.exe fonts" (шрифты пользователя для поиска шрифтов). Включается в main.cpp.
 //
-//   wood_server.exe fonts scan [--installed] [--dir <папка>] [--sub] [--compare] --out <папка результата>
+//   wood_server.exe fonts scan [--installed] [--dir <папка>] [--sub] [--list <файл>] [--compare] --out <папка результата>
 //
+// --list: вместо обхода проверяются только шрифты из готового списка (путь после последней табуляции в строке) -
+// перепроверка woodfontlist.txt. error "nolist" - списка нет или он пуст.
 // Берутся только .ttf и .otf (.ttc пропускаются). Имя читается из самого файла (таблица name), повторы убираются
 // по имени без регистра и разделителей. В папке --dir шрифты ищутся и внутри zip-архивов (только первый уровень;
 // архивы больше ZIP_SRC_MAX и файлы больше FILE_MAX пропускаются, сломанные - в "bad"); путь такого шрифта -
@@ -11,8 +13,8 @@
 //   status.json - {"state":"scan|compare|done|error","done":N,"total":N,"found":N,"dups":N,"bad":N,"missing":N,
 //                 "listfile":0|1,"wait":N,"error":""}, переписывается по ходу работы (докер опрашивает по таймеру).
 // --compare: названия (только названия) шрифтов уходят на ff.mrwoodman.by/api/missing порциями, в ответ - те, которых
-//   в базе поиска нет. Они пишутся в missing.tsv (тот же вид, что fonts.tsv). Если их больше LIST_MAX, вместо этого
-//   для правки в блокноте пишется C:\Temp\woodfontlist.txt: "семейство — начертание<TAB>путь" ("listfile":1).
+//   в базе поиска нет. Они всегда пишутся в C:\Temp\woodfontlist.txt: "семейство — начертание<TAB>путь". Если их не
+//   больше LIST_MAX, ещё и в missing.tsv (тот же вид, что fonts.tsv), иначе "listfile":1 - список правят в блокноте.
 // error: nodir - нет такой папки, write - не записать результат, net - нет связи, http<код> - отказ сервера,
 //   answer - непонятный ответ.
 //
@@ -634,7 +636,10 @@ static bool compare(Progress& pr, const vector<Font>& all, vector<size_t>& missi
 
 static string tsvLine(const Font& f) { return f.name.family + "\t" + f.name.style + "\t" + f.path + "\r\n"; }
 
-static int scan(bool installed, wstring dir, bool sub, bool cmp, const wstring& rejFile, const wstring& out) {
+static bool readList(const wstring& listFile, vector<wstring>& files, size_t& skipped);
+
+// from - готовый список (woodfontlist.txt): проверяются только шрифты из него, без обхода папок
+static int scan(bool installed, wstring dir, bool sub, bool cmp, const wstring& from, const wstring& rejFile, const wstring& out) {
     makeDirs(out);
     Progress pr;
     pr.file = out + L"\\status.json";
@@ -658,7 +663,13 @@ static int scan(bool installed, wstring dir, bool sub, bool cmp, const wstring& 
         fromDir(dir, sub, files, zips, pr);
     }
 
-    pr.total = files.size() + zips.size();
+    vector<wstring> listed;                                  // пути из списка, в том числе "архив|запись"
+    if (!from.empty()) {
+        size_t skipped = 0;
+        if (!readList(from, listed, skipped) || listed.empty()) { pr.write("error", "nolist"); return 1; }
+    }
+
+    pr.total = files.size() + zips.size() + listed.size();
     std::set<wstring> paths, keys;
     string tsv;
     vector<Font> all;
@@ -701,6 +712,16 @@ static int scan(bool installed, wstring dir, bool sub, bool cmp, const wstring& 
             add(src, f + L"|" + e.first);
         }
     }
+    Zip listZip;
+    for (const wstring& f : listed) {
+        pr.done++;
+        pr.tick();
+        string data;
+        if (!loadFont(listZip, f, data)) { pr.bad++; continue; }
+        Src src;
+        src.mem = &data;
+        add(src, f);
+    }
     if (!writeFile(list, tsv.data(), tsv.size())) { pr.write("error", "write"); return 1; }
 
     if (cmp) {
@@ -723,14 +744,17 @@ static int scan(bool installed, wstring dir, bool sub, bool cmp, const wstring& 
         }
         pr.missing = missing.size();
         pr.listfile = missing.size() > LIST_MAX ? 1 : 0;
-        string t;
-        if (pr.listfile) {
-            t = "\xEF\xBB\xBF";                                  // BOM: чтобы блокнот на старых Windows не спутал кодировку
-            for (size_t k : missing)
-                t += all[k].name.family + " \xE2\x80\x94 " + all[k].name.style + "\t" + all[k].path + "\r\n";
-            makeDirs(L"C:\\Temp");
-        } else for (size_t k : missing) t += tsvLine(all[k]);
-        if (!writeFile(pr.listfile ? wstring(LIST_FILE) : miss, t.data(), t.size())) { pr.write("error", "write"); return 1; }
+        // список для блокнота пишется всегда: по нему же идёт перепроверка (--list)
+        string t = "\xEF\xBB\xBF";                               // BOM: чтобы блокнот на старых Windows не спутал кодировку
+        for (size_t k : missing)
+            t += all[k].name.family + " \xE2\x80\x94 " + all[k].name.style + "\t" + all[k].path + "\r\n";
+        makeDirs(L"C:\\Temp");
+        if (!writeFile(wstring(LIST_FILE), t.data(), t.size())) { pr.write("error", "write"); return 1; }
+        if (!pr.listfile) {
+            string rows;
+            for (size_t k : missing) rows += tsvLine(all[k]);
+            if (!writeFile(miss, rows.data(), rows.size())) { pr.write("error", "write"); return 1; }
+        }
     }
     return pr.write("done") ? 0 : 1;
 }
@@ -947,12 +971,12 @@ static int run(int argc, wchar_t** argv) {
         else if (a == L"--rejected" && i + 1 < argc) rejected = argv[++i];
     }
     if (sub_cmd == L"send" && !out.empty() && !list.empty()) return send(list, rejected, out);
-    if (sub_cmd != L"scan" || out.empty() || (!installed && dir.empty())) {
-        fprintf(stderr, "wood_server.exe fonts scan [--installed] [--dir <dir>] [--sub] [--compare] [--rejected <file>] --out <dir>\n"
+    if (sub_cmd != L"scan" || out.empty() || (!installed && dir.empty() && list.empty())) {
+        fprintf(stderr, "wood_server.exe fonts scan [--installed] [--dir <dir>] [--sub] [--list <file>] [--compare] [--rejected <file>] --out <dir>\n"
                         "wood_server.exe fonts send --list <file> [--rejected <file>] --out <dir>\n");
         return 2;
     }
-    return scan(installed, dir, sub, cmp, rejected, out);
+    return scan(installed, dir, sub, cmp, list, rejected, out);
 }
 
 } // namespace fonts
