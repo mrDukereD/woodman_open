@@ -17,8 +17,11 @@
 //     провайдера, net - нет связи, answer - непонятный ответ, а также nokey, slot, store, crypt, args, noprompt.
 //     Отмены здесь нет намеренно: запрос уже оплачивается, поэтому картинки всегда докачиваются в папку.
 //   wood_server.exe ai vectorize --store <файл> --out <папка> --slot <id> --input <картинка PNG/JPG>
+//                                [--provider recraft|vectorizer] [--model test]
 //     Растр -> SVG у Recraft (POST /v1/images/vectorize, картинка уходит как data: URL, SVG скачивается по ссылке
 //     из ответа). status.json и коды те же, что у vector; noinput - картинки нет или она больше 20 МБ.
+//     vectorizer - Vectorizer.AI (POST /api/v1/vectorize, multipart, в ответе сразу SVG); ключ в слоте - пара
+//     "API Id:API Secret" (HTTP Basic); --model test - бесплатный пробный режим с водяными знаками.
 //   wood_server.exe ai chat --store <файл> --out <папка> --slot <id> --provider openrouter|openai --prompt-file <файл>
 //                           [--history <файл: JSON-массив прошлых сообщений>] [--tools <файл: JSON-массив функций>]
 //                           [--url <адрес API для openai>] [--model m] [--ref ...]
@@ -170,7 +173,9 @@ static int vecFail(const wstring& dir, const string& code, const string& message
 }
 
 // POST с ключом в заголовке (переадресации запрещены: ключ не должен уйти на другой адрес); без ключа и тела - GET.
-static bool postJson(const wchar_t* url, const string& key, const string& body, DWORD& status, string& resp) {
+// basic - ключ это пара "id:secret" для HTTP Basic, иначе Bearer.
+static bool postJson(const wchar_t* url, const string& key, const string& body, DWORD& status, string& resp,
+                     const string& type = "application/json", bool basic = false) {
     wchar_t host[256] = {}, path[4096] = {};                       // в подписанных ссылках на результат путь длинный
     URL_COMPONENTSW uc = {};
     uc.dwStructSize = sizeof uc;
@@ -191,8 +196,18 @@ static bool postJson(const wchar_t* url, const string& key, const string& body, 
         DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER, wait = 180000;   // генерация идёт до ответа дольше 90 с по умолчанию
         if (!key.empty()) WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof never);
         WinHttpSetOption(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &wait, sizeof wait);
-        wstring hdr = L"Content-Type: application/json";
-        if (!key.empty()) hdr += L"\r\nAuthorization: Bearer " + toWide(key);
+        wstring hdr = L"Content-Type: " + toWide(type);
+        if (!key.empty() && !basic) hdr += L"\r\nAuthorization: Bearer " + toWide(key);
+        else if (!key.empty()) {
+            DWORD n = 0;
+            CryptBinaryToStringA((const BYTE*)key.data(), (DWORD)key.size(), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &n);
+            string b64(n, 0);
+            if (n && CryptBinaryToStringA((const BYTE*)key.data(), (DWORD)key.size(), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &b64[0], &n)) {
+                b64.resize(n);
+                hdr += L"\r\nAuthorization: Basic " + toWide(b64);
+                SecureZeroMemory(&b64[0], b64.size());
+            }
+        }
         ok = WinHttpSendRequest(req, hdr.c_str(), (DWORD)-1, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0) &&
              WinHttpReceiveResponse(req, nullptr);
         SecureZeroMemory(&hdr[0], hdr.size() * sizeof(wchar_t));
@@ -268,9 +283,10 @@ static const char* httpError(DWORD status) {
            status == 408 || status >= 500 ? "server" : "param";
 }
 
-static bool postRetry(const wchar_t* url, const string& key, const string& body, DWORD& status, string& resp) {
+static bool postRetry(const wchar_t* url, const string& key, const string& body, DWORD& status, string& resp,
+                      const string& type = "application/json", bool basic = false) {
     for (int i = 0; ; i++) {
-        if (!postJson(url, key, body, status, resp)) return false;
+        if (!postJson(url, key, body, status, resp, type, basic)) return false;
         if (status != 429 || i >= 3) return true;                  // повторяем только 429: после сбоя сервера повтор мог бы оплатиться дважды
         Sleep(2000u << i);
     }
@@ -342,6 +358,42 @@ static const char* slotKey(const VecArgs& a, string& key) {
     return "nokey";
 }
 
+// ---- ai vectorize: растр -> SVG у Vectorizer.AI ----
+
+static const wchar_t* const VECTORIZER_URL = L"https://api.vectorizer.ai/api/v1/vectorize";
+static const char* const VECTORIZER_BOUNDARY = "----woodman-ai-7d1f3a9c5e2b4086";
+
+static int vectorizerRun(const VecArgs& a, string& key) {
+    if (key.find(':') == string::npos) return vecFail(a.dir, "key_reject", "API Id:API Secret");
+    string img;
+    if (!readFile(a.input, img, 20ULL * 1024 * 1024) || img.size() < 4) return vecFail(a.dir, "noinput");
+
+    const string b = VECTORIZER_BOUNDARY;
+    // preview отдаёт PNG, поэтому из режимов разрешён только test, иначе production
+    string body = "--" + b + "\r\nContent-Disposition: form-data; name=\"mode\"\r\n\r\n" + (a.model == "test" ? "test" : "production") +
+                  "\r\n--" + b + "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"input.png\"\r\n" +
+                  "Content-Type: application/octet-stream\r\n\r\n";
+    body += img;
+    body += "\r\n--" + b + "--\r\n";
+
+    writeStatus(a.dir, "{\"state\":\"send\"}");
+    DWORD status = 0;
+    string resp;
+    bool sent = postRetry(VECTORIZER_URL, key, body, status, resp, "multipart/form-data; boundary=" + b, true);
+    SecureZeroMemory(&key[0], key.size());
+    if (!sent) return vecFail(a.dir, "net");
+    if (status != 200) {                                           // {"error":{"status":..,"code":..,"message":..}}
+        string msg;
+        shareJsonVal(resp, "message", msg);
+        if (msg.empty()) msg = resp.substr(0, 300);
+        return vecFail(a.dir, httpError(status), "HTTP " + std::to_string(status) + ": " + msg);
+    }
+    if (resp.find("<svg") == string::npos) return vecFail(a.dir, "answer");
+    if (!writeFile(a.dir + L"\\1.svg", resp.data(), resp.size())) return vecFail(a.dir, "store");
+    writeStatus(a.dir, "{\"state\":\"done\",\"files\":[\"1.svg\"],\"credits\":0}");
+    return 0;
+}
+
 // ---- ai vectorize: растр -> SVG у Recraft ----
 
 static const wchar_t* const RECRAFT_TRACE_URL = L"https://external.api.recraft.ai/v1/images/vectorize";
@@ -351,12 +403,14 @@ static int vectorizeRun(const VecArgs& a) {
     makeDirs(a.dir);
     if (a.store.empty() || a.input.empty()) return vecFail(a.dir, "args");
     if (!slotOk(a.slot)) return vecFail(a.dir, "slot");
-    string image;
-    if (!dataUrl(a.input, image)) return vecFail(a.dir, "noinput");
 
     string key;
     const char* ke = slotKey(a, key);
     if (*ke) return vecFail(a.dir, ke);
+    if (a.provider == "vectorizer") return vectorizerRun(a, key);
+
+    string image;
+    if (!dataUrl(a.input, image)) return vecFail(a.dir, "noinput");
 
     writeStatus(a.dir, "{\"state\":\"send\"}");
     string body = "{\"image_url\":\"" + image + "\"}";
