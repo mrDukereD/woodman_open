@@ -1067,67 +1067,6 @@ static void handle(SOCKET s, Req& rq) {
         }
         return reply(s, 405, "method");
     }
-    if (path == "/solvewhy") {                            // журнал решений автосборки (input\solve_why.json): пишет страница рендера рядом с solve.json
-        wstring f = inDir() + L"\\solve_why.json";
-        if (rq.method == "GET") {
-            string txt = "{}"; readFile(f, txt, 8 * 1024 * 1024);
-            return replyJson(s, 200, txt, extra);
-        }
-        if (rq.method == "DELETE") { DeleteFileW(f.c_str()); return replyJson(s, 200, "{\"ok\":true}", extra); }
-        if (rq.method == "POST" || rq.method == "PUT") {
-            if (rq.body.size() > 2 * 1024 * 1024) return reply(s, 413, "too large");
-            JsonCheck jc(rq.body);
-            if (!jc.valid()) return replyJson(s, 400, "{\"ok\":false,\"error\":\"bad json\"}", extra);
-            makeDirs(inDir());
-            if (!writeFile(f, rq.body.data(), rq.body.size())) return replyJson(s, 500, "{\"ok\":false}", extra);
-            return replyJson(s, 200, "{\"ok\":true}", extra);
-        }
-        return reply(s, 405, "method");
-    }
-    if (path == "/renderstat" && rq.method == "POST") {    // журнал сборок для оптимизации автосборщика: окно зовёт после явного 💾; ?hash=<16 hex>&rev=N&name=..&asm=0|1, тело - JSON {final, a1}. Папки render_stat нет - не пишем ничего (сам её не создаём)
-        wstring wk = g_work;                                // журнал лежит рядом с рабочей папкой: <родитель --work>\render_stat
-        while (wk.size() > 3 && (wk.back() == L'\\' || wk.back() == L'/')) wk.pop_back();
-        size_t cut = wk.find_last_of(L"\\/");
-        const wstring root = cut == wstring::npos ? wstring() : wk.substr(0, cut) + L"\\render_stat";
-        if (root.empty() || !exists(root)) return replyJson(s, 200, "{\"ok\":true,\"written\":false}", extra);
-        if (rq.body.size() > 4 * 1024 * 1024) return reply(s, 413, "too large");
-        JsonCheck jc(rq.body);
-        if (!jc.valid()) return replyJson(s, 400, "{\"ok\":false,\"error\":\"bad json\"}", extra);
-        string hash = rq.q("hash"), rev = rq.q("rev");
-        if (hash.size() != 16 || rev.empty() || rev.size() > 6) return replyJson(s, 400, "{\"ok\":false,\"error\":\"bad args\"}", extra);
-        for (char c : hash) if (!isxdigit((unsigned char)c)) return replyJson(s, 400, "{\"ok\":false,\"error\":\"bad hash\"}", extra);
-        for (char c : rev) if (!isdigit((unsigned char)c)) return replyJson(s, 400, "{\"ok\":false,\"error\":\"bad rev\"}", extra);
-        bool isAsm = rq.q("asm") == "1";
-        wstring dir = root + L"\\" + toWide(hash);
-        makeDirs(dir);
-        if (!writeFile(dir + L"\\final.json", rq.body.data(), rq.body.size())) return replyJson(s, 500, "{\"ok\":false}", extra);
-        Svg svg = newestSvg();
-        if (svg.ok) copyIfExists(inDir() + L"\\" + toWide(svg.name), dir + L"\\scene.svg");
-        if (exists(inDir() + L"\\pins.json")) copyIfExists(inDir() + L"\\pins.json", dir + L"\\pins.json"); else DeleteFileW((dir + L"\\pins.json").c_str());
-        // auto_<rev>.json = журнал решений (input\solve_why.json) этого же прогона: ключ тот же, что у solve.json, и оканчивается |r<rev>; иначе (старый exe/рендер, чужая сцена, assemble) - без него
-        string autoSt = isAsm ? "asm" : "nofile";
-        string why;
-        if (!isAsm && readFile(inDir() + L"\\solve_why.json", why, 4 * 1024 * 1024)) {
-            auto keyOf = [](const string& t) { size_t p = t.find("\"key\":\""); if (p == string::npos) return string(); p += 7; size_t e = t.find('"', p); return e == string::npos ? string() : t.substr(p, e - p); };
-            string kw = keyOf(why), ks; string sol; readFile(inDir() + L"\\solve.json", sol, 8 * 1024 * 1024); ks = keyOf(sol);
-            string tail = "|r" + rev;
-            if (kw.empty() || kw != ks) autoSt = "nokey";
-            else if (kw.size() < tail.size() || kw.compare(kw.size() - tail.size(), tail.size(), tail) != 0) autoSt = "rev";
-            else if (writeFile(dir + L"\\auto_" + toWide(rev) + L".json", why.data(), why.size())) autoSt = "ok";
-            else autoSt = "write";
-        }
-        if (autoSt == "ok") {                                  // оставить версии решателя: текущую и предыдущую
-            vector<int> revs;
-            for (const wstring& w : listDir(dir, L"auto_*.json")) { int v = _wtoi(w.c_str() + 5); if (v > 0) revs.push_back(v); }
-            std::sort(revs.begin(), revs.end(), std::greater<int>());
-            for (size_t i = 2; i < revs.size(); i++) DeleteFileW((dir + L"\\auto_" + std::to_wstring(revs[i]) + L".json").c_str());
-        }
-        SYSTEMTIME st; GetLocalTime(&st);
-        char tb[40]; snprintf(tb, sizeof tb, "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        string line = string("{\"t\":\"") + tb + "\",\"hash\":\"" + hash + "\",\"name\":\"" + jsonEsc(rq.q("name")) + "\",\"rev\":" + rev + ",\"asm\":" + (isAsm ? "true" : "false") + ",\"auto\":\"" + autoSt + "\"}\n";
-        writeFile(root + L"\\index.jsonl", line.data(), line.size(), true);
-        return replyJson(s, 200, "{\"ok\":true,\"written\":true,\"auto\":\"" + autoSt + "\"}", extra);
-    }
     if (path == "/save" && rq.method == "POST") {          // снимок из окна просмотра - в output
         const string& b = rq.body;
         if (b.size() < 8 || (unsigned char)b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G')
