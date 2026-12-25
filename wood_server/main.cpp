@@ -357,19 +357,38 @@ static vector<string> shots() {
 static string fmtNum(double d) { char b[40]; sprintf_s(b, "%.0f", d); return b; }
 static double codeVer() {
     double mx = 0;
-    const wchar_t* files[] = { L"\\viewer.html", L"\\src\\renderer.js", L"\\src\\box_solver.js", L"\\src\\flex.js", L"\\src\\patch_scene.js" };
+    const wchar_t* files[] = { L"\\viewer.html", L"\\src\\renderer.js", L"\\src\\box_solver.js", L"\\src\\flex.js", L"\\src\\patch_scene.js",
+        L"\\constructor.html", L"\\src\\cons_core.js", L"\\src\\cons_joints.js", L"\\src\\cons_prof.js", L"\\src\\cons_view.js" };
     for (auto f : files) { double m; if (fileInfo(g_code + f, &m, nullptr)) mx = std::max(mx, m); }
     return mx;
 }
 // Токен и порт сервера просмотра - ОДИН файл на весь докер, не по рабочим папкам генераторов: <родитель --work>\render\viewer.session
 // (рядом с рабочей папкой 3Д-сборщика). Иначе сервер, поднятый одним генератором, для другого отвечает 403 и держит порт.
-static wstring sessionFile() {
+// ownPort != 0 - окно со своим портом (view.txt): рядом свой файл viewer_<порт>.session, чтобы окна двух инструментов жили одновременно.
+static wstring sessionFile(int ownPort = 0) {
     wstring wk = g_work;
     while (wk.size() > 3 && (wk.back() == L'\\' || wk.back() == L'/')) wk.pop_back();
     size_t cut = wk.find_last_of(L"\\/");
     wstring dir = cut == wstring::npos ? wk : wk.substr(0, cut) + L"\\render";
     makeDirs(dir);
-    return dir + L"\\viewer.session";
+    return dir + (ownPort ? L"\\viewer_" + std::to_wstring(ownPort) + L".session" : wstring(L"\\viewer.session"));
+}
+// Окно другого инструмента: work\view.txt «constructor.html 47655» - страница из папки кода и её порт. Нет файла или в нём не то -
+// false, всё как без него. Имя - только [a-z0-9_]+.html, файл в папке кода должен быть, порт 1024..65535.
+static bool viewPage(string& page, int& port) {
+    string t;
+    if (!readFile(g_work + L"\\view.txt", t, 256)) return false;
+    if (t.compare(0, 3, "\xEF\xBB\xBF") == 0) t.erase(0, 3);
+    while (!t.empty() && (t.back() == '\r' || t.back() == '\n' || t.back() == ' ')) t.pop_back();
+    size_t sp = t.find(' ');
+    if (sp == string::npos || sp < 6 || t.compare(sp - 5, 5, ".html") != 0) return false;
+    for (size_t i = 0; i < sp - 5; i++) if (!((t[i] >= 'a' && t[i] <= 'z') || (t[i] >= '0' && t[i] <= '9') || t[i] == '_')) return false;
+    string num = t.substr(sp + 1);
+    if (num.empty() || num.size() > 5 || num.find_first_not_of("0123456789") != string::npos) return false;
+    int p = atoi(num.c_str());
+    if (p < 1024 || p > 65535 || !exists(g_code + L"\\" + toWide(t.substr(0, sp)))) return false;
+    page = t.substr(0, sp); port = p;
+    return true;
 }
 // Какую рабочую папку обслуживает сервер: число в /status. Живой сервер чужой папки заменяется.
 static double workId() {
@@ -438,6 +457,8 @@ static bool allowed(const string& rel) {
     if (startsWith(rel, "textures/") && isTextureName(rel)) return true;                 // textures/<тип>/<файл> или textures/<файл>
     // снимки из окна (*_view_N.png) и кадры камер рендера (<имя>_<камера>.png): окно показывает их в ленте; только PNG, только прямо в папке output
     if (startsWith(rel, "output/") && rel.find('/', 7) == string::npos && (matchView(rel.substr(7), &n) || endsWithI(rel, ".png") || endsWithI(rel, ".stl") || endsWithI(rel, ".cdr"))) return true;       // .stl - для «Поделиться» (список в /ping: stls)
+    string page; int port;
+    if (endsWithI(rel, ".html") && viewPage(page, port) && rel == page) return true;    // страница окна из view.txt
     return false;
 }
 static bool isWorkPath(const string& rel) { return rel == "config.js" || startsWith(rel, "input/") || startsWith(rel, "output/"); }
@@ -1561,9 +1582,9 @@ static void openWindow(const wstring& url) {
     INT_PTR sh = (INT_PTR)ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     if (sh <= 32) logLine("окно просмотра: ShellExecute не открыл адрес, код " + std::to_string((long long)sh));
 }
-static bool readSession(int* port, string* token) {          // render\viewer.session (общий): порт и токен живого сервера просмотра
+static bool readSession(int* port, string* token, int ownPort = 0) {   // render\viewer.session (общий): порт и токен живого сервера просмотра
     string t;
-    if (!readFile(sessionFile(), t, 4096)) return false;
+    if (!readFile(sessionFile(ownPort), t, 4096)) return false;
     int p = atoi(t.c_str());
     size_t sp = t.find(' ');
     if (p <= 0 || sp == string::npos) return false;
@@ -1572,10 +1593,10 @@ static bool readSession(int* port, string* token) {          // render\viewer.se
     *port = p; *token = tk;
     return true;
 }
-static int openViewer(int port) {
+static int openViewer(int port, const string& page = "viewer.html", int ownPort = 0) {
     string token, body;
     int sp; string tk;
-    if (readSession(&sp, &tk) && sp == port) token = tk;
+    if (readSession(&sp, &tk, ownPort) && sp == port) token = tk;
     int st = token.empty() ? 0 : httpGet(port, "/status?k=" + token, &body);
     if (st == 200 && (jsonNum(body, "started") != codeVer() || jsonNum(body, "work") != workId())) {   // сервер от прошлой версии кода или чужой рабочей папки (другой генератор) - просим уйти
         httpGet(port, "/quit?k=" + token, nullptr);
@@ -1586,7 +1607,7 @@ static int openViewer(int port) {
     if (st != 200) {
         token = randomToken();
         string line = std::to_string(port) + " " + token;
-        writeFile(sessionFile(), line.data(), line.size());
+        writeFile(sessionFile(ownPort), line.data(), line.size());
         wstring cmd = L"\"" + selfPath() + L"\" serve --code \"" + g_code + L"\" --work \"" + g_work + L"\" --port " + std::to_wstring(port) + L" --token " + toWide(token);
         HANDLE hp, hj;
         bool ok = spawnJob(cmd, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB, &hp, &hj);
@@ -1610,9 +1631,9 @@ static int openViewer(int port) {
         }
         if (waited > 5000) logLine("Viewer: сервер поднялся за " + std::to_string(waited) + " мс.");
     }
-    wstring url = L"http://127.0.0.1:" + std::to_wstring(port) + L"/viewer.html?k=" + toWide(token);
+    wstring url = L"http://127.0.0.1:" + std::to_wstring(port) + L"/" + toWide(page) + L"?k=" + toWide(token);
     openWindow(url);
-    logLine("Viewer: http://127.0.0.1:" + std::to_string(port) + "/viewer.html");
+    logLine("Viewer: http://127.0.0.1:" + std::to_string(port) + "/" + page);
     return 0;
 }
 
@@ -1853,6 +1874,8 @@ int wmain(int argc, wchar_t** argv) {
 
     if (cmd == L"batch") return runBatch();
     if (cmd == L"view") {
+        string page; int pagePort = 0;       // окно со своей страницей (view.txt): чертёж в input ему не нужен
+        if (viewPage(page, pagePort)) return openViewer(pagePort, page, pagePort != 47653 ? pagePort : 0);
         if (inputSvgs().empty()) { logLine("Viewer: нет прежнего рендера (папка input пуста). Сделайте «Экспорт SVG + рендер»."); return 0; }
         return openViewer(viewPort);
     }

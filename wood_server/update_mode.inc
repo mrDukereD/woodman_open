@@ -551,6 +551,13 @@ static void stopViewerServer(const wstring& work)
     g_work = work;
     int port = 0; string token;
     if (readSession(&port, &token)) httpGet(port, "/quit?k=" + token, nullptr);
+    // окна со своим портом (конструктор коробок): viewer_<порт>.session в той же папке
+    wstring dir = sessionFile();
+    dir.resize(dir.find_last_of(L"\\/"));
+    for (const wstring& f : listDir(dir, L"viewer_*.session")) {
+        int p = _wtoi(f.c_str() + 7);
+        if (p > 0 && readSession(&port, &token, p)) httpGet(port, "/quit?k=" + token, nullptr);
+    }
     g_work = save;
 }
 

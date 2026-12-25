@@ -10,6 +10,7 @@
 #include <map>
 #include <fstream>
 #include <algorithm>
+#include <functional>
 #include <winhttp.h>
 
 #include "resource.h"
@@ -271,11 +272,28 @@ static bool CopyDirRecursive(const std::wstring& src, const std::wstring& dst, b
     return allOk;
 }
 
+// Папка - ссылка (symlink или junction) на другое место: рабочая копия разработчика слинкована в Addons
+static bool IsDirLink(const std::wstring& path)
+{
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(path.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK || fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
+}
+
+// Сквозь ссылку не удаляем: убирается только она сама, файлы за ней остаются.
 static void DeleteIfExists(const std::wstring& path)
 {
     DWORD attr = GetFileAttributesW(path.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES) return;
 
+    if (IsDirLink(path)) {
+        const bool ok = RemoveDirectoryW(path.c_str()) != FALSE;
+        LogLine((ok ? L"INFO: link removed, its target is kept: " : L"ERROR: cannot remove link: ") + path);
+        return;
+    }
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
         std::wstring mask = path + L"\\*";
         WIN32_FIND_DATAW fd{};
@@ -376,6 +394,29 @@ static std::map<std::wstring, std::wstring> g_en = {
     {L"RestoreCannotClear", L"Cannot clear {0}."},
     {L"RestoreCopyWpanel", L"Copy failed: wpanel."},
     {L"RestoreCopySettings", L"Copy failed: settings."},
+    // полная копия (full_copy.inc)
+    {L"FullCopy", L"Full copy..."},
+    {L"FullRestore", L"Restore full copy..."},
+    {L"HintFullCopy", L"Save everything WPanel needs to work on another computer or after reinstalling Windows: the docker itself, settings, the woodman folder in Documents and your templates. The copy goes to the folder you choose."},
+    {L"HintFullRestore", L"Restore WPanel from a full copy into the selected CorelDRAW. If the installer is started from the copy folder, that copy is used."},
+    {L"FullPickDst", L"Where to save the full copy (better a flash drive or another disk)"},
+    {L"FullPickSrc", L"Select the full copy folder (woodman_copy_...)"},
+    {L"FullCopying", L"Copying"},
+    {L"FullRestoring", L"Restoring"},
+    {L"FullNoWpanel", L"WPanel is not installed in the selected CorelDRAW:\n{0}"},
+    {L"FullBadDst", L"The copy cannot be saved here: this folder is a part of WPanel, its data or the installer folder. Choose another one."},
+    {L"FullSystemDrive", L"This is the Windows disk. If you reinstall Windows and format it, the copy will be lost. Save here anyway?"},
+    {L"FullNoSpace", L"Not enough free disk space, {0} needed."},
+    {L"FullCopyFailed", L"The copy was not created. Could not copy:{0}"},
+    {L"FullCopyDone", L"Full copy created ({1}):\n{0}\n\nTo restore, run wood_install.exe from this folder.\n\nThe copy contains your e-mail and subscription key: do not give it to anyone."},
+    {L"FullTemplWide", L"Templates were NOT copied: the folder is too broad ({0}). Copy them yourself."},
+    {L"FullSomeFailed", L"Could not copy some files:{0}"},
+    {L"FullNotCopy", L"This is not a WPanel full copy:\n{0}"},
+    {L"FullLinked", L"This folder is a link to another place, restoring would erase the files there. Remove the link first:\n{0}"},
+    {L"FullRestoreConfirm", L"Restore the full copy?\n{0}\n\nInto:\n{1}\n\nWPanel and its settings will be replaced (the current ones are saved as a separate backup first). Files in Documents and templates are only added; files newer than the copy stay. CorelDRAW must be closed."},
+    {L"FullRestoreFailed", L"Could not restore:{0}"},
+    {L"FullRestoreDone", L"Restored. Start CorelDRAW.\n\nAI and order service keys have to be entered again: Windows encrypts them for one account. On another computer the subscription key may need to be re-linked."},
+    {L"FullMissingPaths", L"These paths from the settings do not exist on this computer, set them again if needed:{0}"},
 };
 
 static std::map<std::wstring, std::wstring> g_inst; // current language dictionary
@@ -848,11 +889,12 @@ static std::vector<FoundPath> DetectCorelAddons()
 }
 
 // ---------------- UI Helpers ----------------
-static std::wstring BrowseForFolder(HWND owner)
+static std::wstring BrowseForFolder(HWND owner, const wchar_t* titleKey = L"SelectFolderDialogTitle")
 {
+    const std::wstring title = T(titleKey);   // живёт, пока открыт диалог
     BROWSEINFOW bi{};
     bi.hwndOwner = owner;
-    bi.lpszTitle = T(L"SelectFolderDialogTitle").c_str();
+    bi.lpszTitle = title.c_str();
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
 
     PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
@@ -960,6 +1002,8 @@ static void ApplyTooltips(HWND hDlg)
     SetTooltip(hDlg, IDC_BTN_RESTORE_SETTINGS, T(L"HintRestoreSettings"));
     SetTooltip(hDlg, IDC_BTN_FULL_CLEANUP, T(L"HintFullCleanup"));
     SetTooltip(hDlg, IDC_BTN_COREL_TWEAK, T(L"HintCorelTweak"));
+    SetTooltip(hDlg, IDC_BTN_FULL_COPY, T(L"HintFullCopy"));
+    SetTooltip(hDlg, IDC_BTN_FULL_RESTORE, T(L"HintFullRestore"));
 }
 
 static void ApplyUiText(HWND hDlg)
@@ -973,6 +1017,8 @@ static void ApplyUiText(HWND hDlg)
     SetDlgItemTextW(hDlg, IDC_BTN_BACKUP_SETTINGS, T(L"SaveSettings").c_str());
     SetDlgItemTextW(hDlg, IDC_BTN_RESTORE_SETTINGS, T(L"RestoreSettings").c_str());
     SetDlgItemTextW(hDlg, IDC_BTN_FULL_CLEANUP, T(L"FullCleanup").c_str());
+    SetDlgItemTextW(hDlg, IDC_BTN_FULL_COPY, T(L"FullCopy").c_str());
+    SetDlgItemTextW(hDlg, IDC_BTN_FULL_RESTORE, T(L"FullRestore").c_str());
     SetDlgItemTextW(hDlg, IDC_BTN_EXIT, T(L"Exit").c_str());
 
     SetDlgItemTextW(hDlg, IDC_STATIC_LANG, T(L"Language").c_str());
@@ -1366,13 +1412,9 @@ static std::wstring FindLockedFiles(const std::wstring& dstRoot, const std::wstr
     return locked;
 }
 
-// Сервер просмотра рендера (bin\wood_server.exe) закрывается командой /quit: порт и токен лежат в
-// <Документы>\woodman\render\viewer.session ("порт токен"). Ждём, пока он отпустит exe (до 3 с).
-static void StopViewerServer(const std::wstring& dstRoot)
+// Просим один сервер просмотра уйти: в файле сессии "порт токен"
+static void QuitViewerSession(const std::wstring& f)
 {
-    wchar_t docs[MAX_PATH]{};
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docs))) return;
-    std::wstring f = std::wstring(docs) + L"\\woodman\\render\\viewer.session";
     HANDLE h = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     char buf[512]{}; DWORD n = 0;
@@ -1399,6 +1441,22 @@ static void StopViewerServer(const std::wstring& dstRoot)
         WinHttpCloseHandle(c);
     }
     WinHttpCloseHandle(s);
+}
+
+// Серверы просмотра (bin\wood_server.exe) закрываются командой /quit: порт и токен лежат в <Документы>\woodman\render\viewer.session,
+// у окон со своим портом (конструктор коробок) - рядом, в viewer_<порт>.session. Ждём, пока они отпустят exe (до 3 с).
+static void StopViewerServer(const std::wstring& dstRoot)
+{
+    wchar_t docs[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, docs))) return;
+    const std::wstring dir = std::wstring(docs) + L"\\woodman\\render\\";
+    std::vector<std::wstring> files;
+    WIN32_FIND_DATAW fd{};
+    HANDLE fh = FindFirstFileW((dir + L"viewer*.session").c_str(), &fd);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) files.push_back(dir + fd.cFileName); } while (FindNextFileW(fh, &fd));
+    FindClose(fh);
+    for (const auto& f : files) QuitViewerSession(f);
     const std::wstring exe = dstRoot + L"\\bin\\wood_server.exe";
     for (int i = 0; i < 10 && PathFileExistsW(exe.c_str()); i++) {
         HANDLE w = CreateFileW(exe.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1800,19 +1858,21 @@ struct InstallJob {
     HWND hwnd = nullptr;
     HANDLE thread = nullptr;
     HFONT bigFont = nullptr;
+    std::function<int()> work;         // другая работа в том же окне (полная копия): вместо InstallCore, итог показывает вызвавший
+    std::wstring busy;                 // её надпись вместо "Устанавливается"
 };
 
 static DWORD WINAPI InstallThreadProc(LPVOID p)
 {
     InstallJob* j = (InstallJob*)p;
-    j->rc = InstallCore(j->target, j->opts, &j->locked, nullptr);
+    j->rc = j->work ? j->work() : InstallCore(j->target, j->opts, &j->locked, nullptr);
     PostMessageW(j->hwnd, WM_APP_INSTALL_DONE, 0, 0);
     return 0;
 }
 
 static void ProgressSetDotsText(HWND h, InstallJob* j)
 {
-    SetDlgItemTextW(h, IDC_STATIC_PROGRESS, (T(L"Installing") + std::wstring(j->dots, L'.')).c_str());
+    SetDlgItemTextW(h, IDC_STATIC_PROGRESS, ((j->busy.empty() ? T(L"Installing") : j->busy) + std::wstring(j->dots, L'.')).c_str());
 }
 
 // Надпись "Устанавливается..." выровнена влево и стоит по центру окна с учётом трёх точек:
@@ -1826,7 +1886,7 @@ static void ProgressPlaceLabel(HWND h, InstallJob* j)
     const int margin = pl.x, cw = rc.right;
     HDC dc = GetDC(lbl);
     HFONT old = (HFONT)SelectObject(dc, j->bigFont ? j->bigFont : (HFONT)SendMessageW(lbl, WM_GETFONT, 0, 0));
-    const std::wstring s = T(L"Installing") + L"...";
+    const std::wstring s = (j->busy.empty() ? T(L"Installing") : j->busy) + L"...";
     SIZE sz{};
     GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &sz);
     SelectObject(dc, old); ReleaseDC(lbl, dc);
@@ -1931,7 +1991,7 @@ static INT_PTR CALLBACK ProgressDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(h, kProgressTimer);
         if (j->thread) { WaitForSingleObject(j->thread, INFINITE); CloseHandle(j->thread); j->thread = nullptr; }
         j->done = true;
-        if (j->rc != 0) { EndDialog(h, IDNO); return TRUE; }
+        if (j->rc != 0 || j->work) { EndDialog(h, IDNO); return TRUE; }
         ProgressShowDone(h, j);
         return TRUE;
 
@@ -2276,6 +2336,8 @@ static void DoRestoreFromBackup(HWND hDlg)
     ShowMsg(hDlg, std::wstring(T(L"Error")) + L" " + err, MB_ICONERROR);
 }
 
+#include "full_copy.inc"
+
 // ---------------- Dialog ----------------
 static INT_PTR CALLBACK DlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam)
 {
@@ -2518,6 +2580,14 @@ static INT_PTR CALLBACK DlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lPara
 
         case IDC_BTN_FULL_CLEANUP:
             DoFullCleanup(hDlg);
+            return TRUE;
+
+        case IDC_BTN_FULL_COPY:
+            DoFullCopy(hDlg);
+            return TRUE;
+
+        case IDC_BTN_FULL_RESTORE:
+            DoFullRestore(hDlg);
             return TRUE;
 
         case IDC_BTN_VIDEO:
