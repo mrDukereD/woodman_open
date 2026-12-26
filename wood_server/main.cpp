@@ -895,6 +895,33 @@ static void shareRelay(SOCKET s, Req& rq, const string& act, const string& extra
     return replyJson(s, 200, out, extra);
 }
 
+static wstring selfPath();
+// «В конструктор»: рабочая папка конструктора коробок - соседняя с нашей, <родитель --work>\constructor
+static wstring consDir() {
+    size_t cut = g_work.find_last_of(L"\\/");
+    return cut == wstring::npos ? wstring() : g_work.substr(0, cut) + L"\\constructor";
+}
+// Положить макет (целый pins.json) и открыть окно конструктора, как это делает докер кнопкой «Открыть конструктор»: тексты окна
+// берём из своего config.js (там все rnd_*), view.txt - если его ещё нет. Дальше всё делает «wood_server view»
+static bool openCons(const string& pins) {
+    wstring d = consDir(), in = d + L"\\input";
+    string t;
+    if (d.empty() || !exists(g_code + L"\\constructor.html")) return false;
+    makeDirs(in);
+    if (readFile(g_work + L"\\config.js", t, 8 * 1024 * 1024) && t.find("rnd_cns_") != string::npos) writeFile(d + L"\\config.js", t.data(), t.size());
+    if (!exists(d + L"\\config.js")) return false;
+    if (!exists(d + L"\\view.txt")) { t = "constructor.html 47655"; if (!writeFile(d + L"\\view.txt", t.data(), t.size())) return false; }
+    if (!writeFile(in + L"\\pins.json", pins.data(), pins.size())) return false;
+    DeleteFileW((in + L"\\edits.json").c_str());            // развёртка прошлого окна не должна всплыть в докере
+    wstring cmd = L"\"" + selfPath() + L"\" view --code \"" + g_code + L"\" --work \"" + d + L"\"" + (g_noWindow ? L" --nowindow" : L"");
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+    STARTUPINFOW si = {}; si.cb = sizeof si;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return true;
+}
+
 static void handle(SOCKET s, Req& rq) {
     // --- защита: Host и Origin только свои, токен (если задан) ---
     string host = lower(rq.h.count("host") ? rq.h["host"] : "");
@@ -1019,6 +1046,18 @@ static void handle(SOCKET s, Req& rq) {
     if (path == "/patch" && rq.method == "GET") {         // input\patch\patch_names.json: имена и габариты выбранных фигур, переданных кнопкой «Передать в 3Д» (рядом patch.svg - обычный файл input/patch/patch.svg)
         string txt = "{}"; readFile(inDir() + L"\\patch\\patch_names.json", txt, 8 * 1024 * 1024);
         return replyJson(s, 200, txt, extra);
+    }
+    if (path == "/tocons") {                              // «В конструктор»: GET - прежняя модель конструктора (pins.json), POST - новый pins.json и открыть окно
+        if (rq.method == "GET") {
+            string txt = "{}"; readFile(consDir() + L"\\input\\pins.json", txt, 8 * 1024 * 1024);
+            return replyJson(s, 200, txt, extra);
+        }
+        if (rq.method != "POST") return reply(s, 405, "method");
+        if (rq.body.size() > 2 * 1024 * 1024) return reply(s, 413, "too large");
+        JsonCheck jc(rq.body);
+        if (!jc.valid()) return replyJson(s, 400, "{\"ok\":false,\"error\":\"bad json\"}", extra);
+        bool ok = openCons(rq.body);
+        return replyJson(s, ok ? 200 : 500, ok ? "{\"ok\":true}" : "{\"ok\":false}", extra);
     }
     if (path == "/edits") {                               // input\edits.json: правки узлов фигур Corel из окна (пазы за двигаемой деталью); читает кнопка докера
         wstring f = inDir() + L"\\edits.json";
